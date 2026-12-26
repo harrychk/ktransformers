@@ -241,7 +241,26 @@ class AMX_MOE_TP : public AMX_MOE_BASE<T, AMX_MOE_TP<T>> {
     auto& bb = do_up ? up_bb_[expert_idx] : gate_bb_[expert_idx];
     auto& bc = do_up ? up_bc_[expert_idx] : gate_bc_[expert_idx];
 
-    if (qlen > 4 * config_.expert_num / config_.num_experts_per_tok) {
+    if constexpr (amx::fused_down_bf16_v<T>) {
+      // Opt-in (KT_INT4_FUSED_GATEUP=1): the gate/up bf16 epilogue is fused the
+      // same way as the down one (stack C tile, apply_scale_to_bf16), so
+      // epilogue_gate_up must not run to_mat either.
+      if (this->m_prefill_gate_up_fused_) {
+        ggml_bf16_t* dst =
+            do_up ? this->m_local_up_output_ptr_[expert_idx] : this->m_local_gate_output_ptr_[expert_idx];
+        if (qlen >= Base::int4_amx_min_qlen()) {
+          amx::integer_mat_mul_down_fused<T, true>(m, config_.intermediate_size, config_.hidden_size, ba.get(),
+                                                   bb.get(), bc.get(), ith, nth, dst);
+        } else {
+          amx::integer_mat_mul_down_fused<T, false>(m, config_.intermediate_size, config_.hidden_size, ba.get(),
+                                                    bb.get(), bc.get(), ith, nth, dst);
+        }
+        return;
+      }
+    }
+    const bool use_amx = amx::token_level_a_v<T> ? (qlen >= Base::int4_amx_min_qlen())
+                                                 : (qlen > 4 * config_.expert_num / config_.num_experts_per_tok);
+    if (use_amx) {
       amx::mat_mul(m, config_.intermediate_size, config_.hidden_size, ba, bb, bc, ith, nth);
     } else {
       amx::vec_mul(m, config_.intermediate_size, config_.hidden_size, ba, bb, bc, ith, nth);
@@ -254,7 +273,26 @@ class AMX_MOE_TP : public AMX_MOE_BASE<T, AMX_MOE_TP<T>> {
     auto& bb = down_bb_[expert_idx];
     auto& bc = down_bc_[expert_idx];
 
-    if (qlen > 4 * config_.expert_num / config_.num_experts_per_tok) {
+    if constexpr (amx::fused_down_bf16_v<T>) {
+      // forward_prefill asks for the fused bf16 epilogue
+      // (GemmKernel224Int4::apply_scale_to_bf16) so the separate fp32 C -> bf16
+      // pass disappears.  Only forward_prefill sets the flag, so the decode
+      // path and the SFT forward keep the historical fp32 C + to_mat flow.
+      if (this->m_prefill_down_fused_ && !Base::int4_old_down()) {
+        ggml_bf16_t* dst = this->m_local_down_output_ptr_[expert_idx];
+        if (qlen >= Base::int4_amx_min_qlen()) {
+          amx::integer_mat_mul_down_fused<T, true>(m, config_.hidden_size, config_.intermediate_size, ba.get(),
+                                                   bb.get(), bc.get(), ith, nth, dst);
+        } else {
+          amx::integer_mat_mul_down_fused<T, false>(m, config_.hidden_size, config_.intermediate_size, ba.get(),
+                                                    bb.get(), bc.get(), ith, nth, dst);
+        }
+        return;
+      }
+    }
+    const bool use_amx = amx::token_level_a_v<T> ? (qlen >= Base::int4_amx_min_qlen())
+                                                 : (qlen > 4 * config_.expert_num / config_.num_experts_per_tok);
+    if (use_amx) {
       amx::mat_mul(m, config_.hidden_size, config_.intermediate_size, ba, bb, bc, ith, nth);
     } else {
       amx::vec_mul(m, config_.hidden_size, config_.intermediate_size, ba, bb, bc, ith, nth);

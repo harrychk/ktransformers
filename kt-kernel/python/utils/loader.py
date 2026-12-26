@@ -8,7 +8,9 @@ This module provides loaders for:
 
 from __future__ import annotations
 
+import json
 import os
+import struct
 import numpy as np
 import torch
 from enum import IntEnum
@@ -227,6 +229,128 @@ class SafeTensorLoader:
         """
         self.file_handle_map.clear()
 
+    def _single_layer_shard(self, base_key: str):
+        """Return the one shard dedicated to *all* keys of ``base_key``.
+
+        The converted AMXINT4/AMXINT8 artifact is written one layer per shard
+        (9216 keys = 384 experts x 4 NUMA x 3 projections x 2 weight/scale),
+        so the whole shard can be read sequentially.  Returns None when the
+        shard is shared with other layers (generic checkpoint layout).
+        """
+        cache = getattr(self, "_layer_shard_cache", None)
+        if cache is None:
+            cache = self._layer_shard_cache = {}
+        if base_key in cache:
+            return cache[base_key]
+        prefix = base_key + "."
+        files = {path for key, path in self.tensor_file_map.items() if key.startswith(prefix)}
+        result = None
+        if len(files) == 1:
+            path = next(iter(files))
+            handle = self.file_handle_map.get(path)
+            keys = handle.keys() if handle is not None else [
+                k for k, p in self.tensor_file_map.items() if p == path
+            ]
+            if all(k.startswith(prefix) for k in keys):
+                result = path
+        cache[base_key] = result
+        return result
+
+    def load_experts_sequential(self, base_key: str, device: str = "cpu"):
+        """Load one layer by reading its dedicated shard start-to-finish.
+
+        The old key-based path calls ``safe_open.get_tensor(key)`` in
+        (numa, expert, projection) order; on NFS that becomes scattered
+        ~1.4 MB reads (~8 MB/s).  This path reads the whole 6.6 GB shard
+        sequentially and dispatches tensors by their safetensors
+        ``data_offsets``, which is what the one-shard-per-layer converted
+        artifact is designed for.  It returns exactly the same dict as
+        ``load_experts``.
+        """
+        if device != "cpu":
+            raise ValueError("load_experts_sequential only supports device='cpu'")
+        path = self._single_layer_shard(base_key)
+        if path is None:
+            raise ValueError(f"{base_key} is not stored as one dedicated shard")
+
+        np_dtypes = {
+            "I8": np.int8, "U8": np.uint8, "I16": np.int16, "I32": np.int32,
+            "I64": np.int64, "F16": np.float16, "F32": np.float32, "F64": np.float64,
+        }
+        prefix = base_key + "."
+        with open(path, "rb") as fh:
+            header_len = struct.unpack("<Q", fh.read(8))[0]
+            header = json.loads(fh.read(header_len))
+            data_start = 8 + header_len
+            entries = []
+            for name, meta in header.items():
+                if name == "__metadata__" or not name.startswith(prefix):
+                    continue
+                s, e = meta["data_offsets"]
+                entries.append((s, e, name, meta["dtype"], meta["shape"]))
+            if not entries:
+                raise ValueError(f"no tensors for {base_key} in {path}")
+            entries.sort(key=lambda item: item[0])
+            lo, hi = entries[0][0], entries[-1][1]
+            buf = bytearray(hi - lo)
+            fh.seek(data_start + lo)
+            nread = fh.readinto(buf)
+            if nread != len(buf):
+                raise IOError(f"short read on {path}: {nread} != {len(buf)}")
+
+        tensors = {}
+        for s, e, name, dtype, shape in entries:
+            np_dtype = np_dtypes.get(dtype)
+            if np_dtype is None:
+                raise TypeError(f"unsupported safetensors dtype {dtype} for {name}")
+            count = (e - s) // np.dtype(np_dtype).itemsize
+            tensors[name] = np.frombuffer(buf, dtype=np_dtype, count=count, offset=s - lo).reshape(shape)
+
+        proj_map = {
+            "ffn_up_exps": "up", "ffn_gate_exps": "gate", "ffn_down_exps": "down",
+            "ffn_up_bwd_exps": "up_bwd", "ffn_gate_bwd_exps": "gate_bwd",
+            "ffn_down_bwd_exps": "down_bwd",
+        }
+        parsed = {}
+        max_numa = -1
+        max_expert = -1
+        for name, arr in tensors.items():
+            parts = name.split(".")
+            pidx = next((i for i, token in enumerate(parts) if token in proj_map), None)
+            if pidx is None or pidx + 4 >= len(parts):
+                continue
+            proj = proj_map[parts[pidx]]
+            expert = int(parts[pidx + 1])
+            numa = int(parts[pidx + 3])
+            kind = parts[pidx + 4]
+            if kind not in ("weight", "scale"):
+                continue
+            parsed[(proj, kind, numa, expert)] = arr
+            max_numa = max(max_numa, numa)
+            max_expert = max(max_expert, expert)
+        if max_numa < 0 or max_expert < 0:
+            raise ValueError(f"no expert tensors parsed for {base_key}")
+
+        pairs = [("up", "weight"), ("gate", "weight"), ("down", "weight"),
+                 ("up", "scale"), ("gate", "scale"), ("down", "scale")]
+        has_bwd = any(proj.endswith("_bwd") for proj, _, _, _ in parsed)
+        if has_bwd:
+            pairs += [("up_bwd", "weight"), ("gate_bwd", "weight"), ("down_bwd", "weight"),
+                      ("up_bwd", "scale"), ("gate_bwd", "scale"), ("down_bwd", "scale")]
+        result = {}
+        for proj, kind in pairs:
+            lists = [[None] * (max_expert + 1) for _ in range(max_numa + 1)]
+            for (p, k, u, e), arr in parsed.items():
+                if p == proj and k == kind:
+                    lists[u][e] = arr
+            result[proj if kind == "weight" else f"{proj}_scale"] = lists
+        for name, lists in result.items():
+            for u, row in enumerate(lists):
+                for e, value in enumerate(row):
+                    if value is None:
+                        raise ValueError(f"missing {name} numa={u} expert={e} for {base_key}")
+        return result
+
     def load_experts(self, base_key: str, device: str = "cpu"):
         """
         Load expert weights from SafeTensor files.
@@ -243,6 +367,9 @@ class SafeTensorLoader:
             Dictionary with keys: up, gate, down, up_scale, gate_scale, down_scale
             Each value is a list of lists: [numa_id][expert_id] -> numpy array
         """
+        if device == "cpu" and os.environ.get("KT_SAFETENSOR_SEQUENTIAL", "1") != "0":
+            if self._single_layer_shard(base_key) is not None:
+                return self.load_experts_sequential(base_key, device)
         up_base_key = f"{base_key}.ffn_up_exps"
         gate_base_key = f"{base_key}.ffn_gate_exps"
         down_base_key = f"{base_key}.ffn_down_exps"
@@ -1067,6 +1194,308 @@ class GGUFLoader:
         data = torch.from_numpy(np.frombuffer(data_bytes, dtype=np.uint8))
 
         return data, ggml_type
+
+
+class GGUFExpertLoader:
+    """Zero-copy routed-expert loader for the ``AMXGGUF`` (AMX-IQ MoE) method.
+
+    This is a thin layer on top of :class:`GGUFLoader` for the P2 AMX-IQ MoE
+    (``AMX_IQ_MOE_TP``) path.  For a DeepSeek-V4.1-Flash ``UD-Q2_K_XL`` GGUF
+    directory each routed-expert tensor is a 3-D tensor
+
+        ``blk.{L}.ffn_{gate,up,down}_exps.weight``
+
+    stored as ``(384 experts, N rows, K/block_values*block_bytes)`` bytes.  The
+    C++ packer addresses every expert directly (no copy, no dequantization in
+    Python), so this loader only hands back, per layer:
+
+    * the 384 per-expert base pointers of each projection
+      (``data.data_ptr() + e * expert_stride``),
+    * the three GGML type ids (16/17/18/21/22/39),
+    * the per-expert and per-row byte pitches,
+
+    plus the ``torch.uint8`` view itself, which pins the GGUF mmap for as long
+    as the caller keeps it (the C++ ``load_weights`` only reads the mmap once,
+    during the task, so ``GGUFLoader`` may be closed after every layer that
+    uses it has been loaded).
+
+    One ``GGUFExpertLoader`` -- and therefore one ``GGUFLoader``/mmap set -- is
+    cached per directory: constructing one per layer would re-scan the six
+    shards (~10 s) and map another 186 GiB of address space.  ``close()`` /
+    ``close_all_handles()`` releases the mapping (model reload / test sweep).
+    """
+
+    # GGML type ids of the six routed-expert formats P1/P2a support.
+    IQ2_XXS = 16
+    IQ2_XS = 17
+    IQ3_XXS = 18
+    IQ3_S = 21
+    IQ2_S = 22
+    MXFP4 = 39
+    AMXGGUF_GGML_TYPES = frozenset({IQ2_XXS, IQ2_XS, IQ3_XXS, IQ3_S, IQ2_S, MXFP4})
+    GGML_TYPE_NAMES = {
+        IQ2_XXS: "IQ2_XXS",
+        IQ2_XS: "IQ2_XS",
+        IQ3_XXS: "IQ3_XXS",
+        IQ3_S: "IQ3_S",
+        IQ2_S: "IQ2_S",
+        MXFP4: "MXFP4",
+    }
+    _PROJECTIONS = (
+        ("gate", "ffn_gate_exps"),
+        ("up", "ffn_up_exps"),
+        ("down", "ffn_down_exps"),
+    )
+
+    # One shared loader per GGUF directory (the mmap must outlive every layer's
+    # load_weights; the wrappers keep a strong reference for the whole run).
+    _instances: dict = {}
+
+    def __init__(self, gguf_path: str):
+        self.gguf_path = os.path.abspath(gguf_path)
+        self.loader = GGUFLoader(self.gguf_path)
+        # Keep the per-layer uint8 views alive next to the mmap: their
+        # ``data_ptr()`` values are what the C++ packer reads.
+        self._tensor_refs: list = []
+        self.closed = False
+
+    # -- lifecycle ---------------------------------------------------------
+    @classmethod
+    def get(cls, gguf_path: str) -> "GGUFExpertLoader":
+        """Return the process-wide loader for ``gguf_path`` (created on first use)."""
+        key = os.path.abspath(gguf_path)
+        inst = cls._instances.get(key)
+        if inst is None:
+            inst = cls(gguf_path)
+            cls._instances[key] = inst
+        return inst
+
+    def close(self) -> None:
+        """Close the cached GGUF loader and drop the per-layer tensor views.
+
+        The C++ MoE reads the mmap only while ``load_weights`` runs, so this is
+        only safe once every layer that should load from this file has been
+        loaded (SGLang keeps the loader for the whole server lifetime).
+        """
+        loader = self.loader
+        self.loader = None
+        self._tensor_refs.clear()
+        GGUFExpertLoader._instances.pop(self.gguf_path, None)
+        if loader is None:
+            return
+        for mm in loader.file_data_map.values():
+            raw = getattr(mm, "_mmap", None)
+            if raw is not None:
+                try:
+                    raw.close()
+                except (OSError, ValueError):
+                    pass
+        loader.file_data_map.clear()
+
+    # The generic NativeMoEWrapper teardown calls ``close_all_handles`` on any
+    # cached loader; keep the same name so ``force_release_loader`` works.
+    def close_all_handles(self) -> None:
+        self.close()
+
+    # -- layer access ------------------------------------------------------
+    def has_layer(self, layer_idx: int) -> bool:
+        return all(
+            f"blk.{layer_idx}.{key}.weight" in self.loader.tensor_info
+            for _, key in self._PROJECTIONS
+        )
+
+    def load_layer(
+        self,
+        layer_idx: int,
+        num_experts: int,
+        hidden_size: int,
+        intermediate_size: int,
+    ) -> dict:
+        """Build the per-expert pointer table of one routed-expert MoE layer.
+
+        Returns::
+
+            {
+              "layer_idx": L, "num_experts": 384,
+              "gate_type": ..., "up_type": ..., "down_type": ...,
+              "gate": {"ptrs": [...384 ints...], "expert_stride": ...,
+                        "row_bytes": ..., "rows": N, "cols": K,
+                        "ggml_type": ..., "data": uint8 view},
+              "up": {...}, "down": {...},
+            }
+
+        No tensor data is copied: ``ptrs[e]`` points into the GGUF mmap and the
+        ``data`` views keep those pages mapped.
+        """
+        if self.loader is None:
+            raise RuntimeError(
+                f"GGUFExpertLoader for {self.gguf_path!r} was closed; create a new one"
+            )
+        if num_experts <= 0:
+            raise ValueError(f"num_experts must be positive, got {num_experts}")
+
+        result: dict = {
+            "layer_idx": int(layer_idx),
+            "num_experts": int(num_experts),
+        }
+        types: dict = {}
+        for proj, gguf_suffix in self._PROJECTIONS:
+            name = f"blk.{layer_idx}.{gguf_suffix}.weight"
+            info = self.loader.tensor_info.get(name)
+            if info is None:
+                raise KeyError(
+                    f"GGUF layer {layer_idx}: routed-expert tensor {name!r} is "
+                    f"missing from {self.gguf_path!r}"
+                )
+            # GGUFLoader stores the GGUF-shaped tensor reversed into torch
+            # order: [num_experts, N (out rows), K (in features)].
+            shape = [int(v) for v in info["shape"]]
+            if len(shape) != 3:
+                raise ValueError(
+                    f"GGUF layer {layer_idx} {name}: expected a 3-D "
+                    f"[experts, rows, k] tensor, got shape {shape}"
+                )
+            if proj == "down":
+                rows, cols = hidden_size, intermediate_size
+            else:
+                rows, cols = intermediate_size, hidden_size
+            if shape[0] != num_experts or shape[1] != rows or shape[2] != cols:
+                raise ValueError(
+                    f"GGUF layer {layer_idx} {name}: tensor shape {shape} does "
+                    f"not match the model ({num_experts} experts, {rows} rows, "
+                    f"{cols} k)"
+                )
+
+            data, ggml_type = self.loader.get_undequanted_tensor_and_ggml_type(name)
+            type_id = int(ggml_type)
+            if type_id not in self.AMXGGUF_GGML_TYPES:
+                raise ValueError(
+                    f"GGUF layer {layer_idx} {name}: GGML type {type_id} "
+                    f"({getattr(ggml_type, 'name', ggml_type)}) is not supported "
+                    f"by the AMXGGUF MoE; supported: "
+                    f"{sorted(self.GGML_TYPE_NAMES.items())}"
+                )
+            block_values, block_bytes = GGML_QUANT_SIZES[ggml_type]
+            if cols % block_values:
+                raise ValueError(
+                    f"GGUF layer {layer_idx} {name}: k={cols} is not a multiple "
+                    f"of the GGML block size {block_values}"
+                )
+            row_bytes = (cols // block_values) * block_bytes
+            per_expert = rows * row_bytes
+            if data.numel() != num_experts * per_expert:
+                raise ValueError(
+                    f"GGUF layer {layer_idx} {name}: {data.numel()} bytes do not "
+                    f"match {num_experts} experts x {rows} rows x {row_bytes} B"
+                )
+            base = data.data_ptr()
+            expert_stride = data.numel() // num_experts
+            ptrs = [base + e * expert_stride for e in range(num_experts)]
+            result[proj] = {
+                "data": data,
+                "ggml_type": type_id,
+                "ptrs": ptrs,
+                "expert_stride": int(expert_stride),
+                "row_bytes": int(row_bytes),
+                "rows": int(rows),
+                "cols": int(cols),
+                # One on-disk GGUF block; needed to turn an intermediate
+                # column offset into a byte offset inside each ``down`` row
+                # (cross-process CPU-expert TP, see shard_layer_intermediate).
+                "block_values": int(block_values),
+                "block_bytes": int(block_bytes),
+            }
+            types[proj] = type_id
+            self._tensor_refs.append(data)
+
+        if types["gate"] != types["up"]:
+            raise ValueError(
+                f"GGUF layer {layer_idx}: gate type {types['gate']} != up type "
+                f"{types['up']}; the AMX-IQ MoE bindings require gate == up"
+            )
+        result["gate_type"] = types["gate"]
+        result["up_type"] = types["up"]
+        result["down_type"] = types["down"]
+        return result
+
+    def shard_layer_intermediate(self, layer: dict, inter_off: int, inter_size: int) -> dict:
+        """Restrict a ``load_layer`` pointer table to one intermediate slice.
+
+        Cross-process CPU-expert TP (``--kt-cpu-expert-tp shard``) keeps all
+        routed experts on every rank but only ``[inter_off, inter_off +
+        inter_size)`` of their intermediate dimension.  The GGUF tensors are
+        zero-copy, so this only rewrites the 384 per-expert base pointers:
+
+          * gate/up are ``[experts, inter, hidden]`` row-major, so a row offset
+            is ``inter_off * row_bytes`` (row pitch = one hidden row, unchanged);
+          * down is ``[experts, hidden, inter]`` row-major, so a k offset is an
+            *in-row byte* offset ``inter_off / block_values * block_bytes``.
+            The source row pitch stays the full intermediate size; the C++
+            packer receives it separately through
+            ``MOEConfig.source_intermediate_size`` (a sliced pointer table
+            cannot encode both the offset and the pitch).
+
+        The returned table is a shallow copy of ``layer`` whose ``ptrs`` are
+        offset; ``data``/``expert_stride``/``row_bytes`` still describe the full
+        source tensor.  ``inter_off``/``inter_size`` are recorded at the top
+        level for logging and for the C++ config.
+        """
+        if self.loader is None:
+            raise RuntimeError(
+                f"GGUFExpertLoader for {self.gguf_path!r} was closed; create a new one"
+            )
+        inter_off = int(inter_off)
+        inter_size = int(inter_size)
+        if inter_off < 0 or inter_size <= 0:
+            raise ValueError(
+                f"invalid intermediate slice [{inter_off}, {inter_off + inter_size})"
+            )
+
+        sharded = dict(layer)
+        for proj in ("gate", "up"):
+            meta = layer[proj]
+            block_values = meta["block_values"]
+            if inter_off % block_values or inter_size % block_values:
+                raise ValueError(
+                    f"GGUF layer {layer.get('layer_idx')} {proj}: intermediate "
+                    f"slice [{inter_off}, {inter_off + inter_size}) is not a "
+                    f"whole number of {block_values}-value GGUF blocks"
+                )
+            if inter_off + inter_size > meta["rows"]:
+                raise ValueError(
+                    f"GGUF layer {layer.get('layer_idx')} {proj}: slice "
+                    f"[{inter_off}, {inter_off + inter_size}) exceeds the "
+                    f"tensor's intermediate size {meta['rows']}"
+                )
+            row_bytes = meta["row_bytes"]
+            sharded[proj] = {
+                **meta,
+                "ptrs": [p + inter_off * row_bytes for p in meta["ptrs"]],
+            }
+
+        meta = layer["down"]
+        block_values = meta["block_values"]
+        block_bytes = meta["block_bytes"]
+        if inter_off % block_values or inter_size % block_values:
+            raise ValueError(
+                f"GGUF layer {layer.get('layer_idx')} down: intermediate slice "
+                f"[{inter_off}, {inter_off + inter_size}) is not a whole number "
+                f"of {block_values}-value GGUF blocks"
+            )
+        if inter_off + inter_size > meta["cols"]:
+            raise ValueError(
+                f"GGUF layer {layer.get('layer_idx')} down: slice "
+                f"[{inter_off}, {inter_off + inter_size}) exceeds the tensor's "
+                f"intermediate size {meta['cols']}"
+            )
+        k_byte_off = inter_off // block_values * block_bytes
+        sharded["down"] = {
+            **meta,
+            "ptrs": [p + k_byte_off for p in meta["ptrs"]],
+        }
+        sharded["inter_off"] = inter_off
+        sharded["inter_size"] = inter_size
+        return sharded
 
 
 class GPTQSafeTensorLoader(FP8SafeTensorLoader):

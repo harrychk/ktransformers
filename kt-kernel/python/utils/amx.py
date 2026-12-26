@@ -1,5 +1,6 @@
 import glob
 import json
+import logging
 import os
 import sys
 import weakref
@@ -14,6 +15,7 @@ from .loader import (
     CompressedSafeTensorLoader,
     FP8SafeTensorLoader,
     BF16SafeTensorLoader,
+    GGUFExpertLoader,
     GPTQSafeTensorLoader,
     MXFP4SafeTensorLoader,
     NVFP4SafeTensorLoader,
@@ -27,6 +29,9 @@ AMXInt8_MOE = getattr(_moe_mod, "AMXInt8_MOE", None)
 AMXInt4_KGroup_MOE = getattr(_moe_mod, "AMXInt4_KGroup_MOE", None)
 AMXInt4_KGroupBlocked_MOE = getattr(_moe_mod, "AMXInt4_KGroupBlocked_MOE", None)
 AMXFP4_KGroup_MOE = getattr(_moe_mod, "AMXFP4_KGroup_MOE", None)
+# MXFP4 consumed directly on AMX BF16 tiles (FP4 -> bf16 decode in registers).
+AMXFP4_MOE = getattr(_moe_mod, "AMXFP4_MOE", None)
+AMXFP4_64_MOE = getattr(_moe_mod, "AMXFP4_64_MOE", None)
 AMXMXFP8_KGroup_MOE = getattr(_moe_mod, "AMXMXFP8_KGroup_MOE", None)
 AMXFP8_MOE = getattr(_moe_mod, "AMXFP8_MOE", None)
 AMXBF16_MOE = getattr(_moe_mod, "AMXBF16_MOE", None)
@@ -43,11 +48,38 @@ AVXVNNI256RawInt4_MOE = getattr(_moe_mod, "AVXVNNI256RawInt4_MOE", None)
 SYCLGPTQInt4_MOE = getattr(_moe_mod, "SYCLGPTQInt4_MOE", None)
 SYCLXMXGPTQInt4_MOE = getattr(_moe_mod, "SYCLXMXGPTQInt4_MOE", None)
 
+# AMXGGUF: GGUF IQ2/IQ3/MXFP4 routed experts packed straight into the AMX-IQ
+# BufferB layout (P2a `AMX_IQ_MOE_TP<GK, DK>`).  One bound class per
+# (gate==up GGML type, down GGML type) pair; select with
+# `_AMXIQ_MOE_BINDINGS[(gate_type, down_type)]`.  A missing entry means the
+# class is not compiled into this kt_kernel_ext build (P2a binds all seven).
+_AMXIQ_MOE_BINDINGS = {
+    (17, 39): getattr(_moe_mod, "AMXIQ_MOE_IQ2XS_MXFP4", None),  # IQ2_XS  + MXFP4
+    (16, 16): getattr(_moe_mod, "AMXIQ_MOE_IQ2XXS_IQ2XXS", None),  # IQ2_XXS + IQ2_XXS
+    (16, 18): getattr(_moe_mod, "AMXIQ_MOE_IQ2XXS_IQ3XXS", None),  # IQ2_XXS + IQ3_XXS
+    (22, 39): getattr(_moe_mod, "AMXIQ_MOE_IQ2S_MXFP4", None),  # IQ2_S   + MXFP4
+    (22, 21): getattr(_moe_mod, "AMXIQ_MOE_IQ2S_IQ3S", None),  # IQ2_S   + IQ3_S
+    (18, 21): getattr(_moe_mod, "AMXIQ_MOE_IQ3XXS_IQ3S", None),  # IQ3_XXS + IQ3_S
+    (18, 18): getattr(_moe_mod, "AMXIQ_MOE_IQ3XXS_IQ3XXS", None),  # IQ3_XXS + IQ3_XXS
+}
+_AMXIQ_MOE_BINDING_NAMES = {
+    (17, 39): "AMXIQ_MOE_IQ2XS_MXFP4",
+    (16, 16): "AMXIQ_MOE_IQ2XXS_IQ2XXS",
+    (16, 18): "AMXIQ_MOE_IQ2XXS_IQ3XXS",
+    (22, 39): "AMXIQ_MOE_IQ2S_MXFP4",
+    (22, 21): "AMXIQ_MOE_IQ2S_IQ3S",
+    (18, 21): "AMXIQ_MOE_IQ3XXS_IQ3S",
+    (18, 18): "AMXIQ_MOE_IQ3XXS_IQ3XXS",
+}
+
+logger = logging.getLogger(__name__)
+
 _HAS_AMXINT4_SUPPORT = AMXInt4_MOE is not None
 _HAS_AMXINT8_SUPPORT = AMXInt8_MOE is not None
 _HAS_RAWINT4_SUPPORT = AMXInt4_KGroup_MOE is not None
 _HAS_RAWINT4_BLOCKED_SUPPORT = AMXInt4_KGroupBlocked_MOE is not None
 _HAS_MXFP4_SUPPORT = AMXFP4_KGroup_MOE is not None
+_HAS_AMX_FP4_SUPPORT = AMXFP4_MOE is not None
 _HAS_MXFP8_SUPPORT = AMXMXFP8_KGroup_MOE is not None
 _HAS_FP8_SUPPORT = AMXFP8_MOE is not None
 _HAS_BF16_SUPPORT = AMXBF16_MOE is not None
@@ -343,6 +375,14 @@ def _select_mxfp4_backend():
     """
     forced = os.getenv("KT_MXFP4_BACKEND", "").strip().lower()
 
+    if forced in ("amx_tile", "amx_bf16", "amxfp4"):
+        if not _HAS_AMX_FP4_SUPPORT:
+            raise RuntimeError(
+                "KT_MXFP4_BACKEND=amx_tile requested, but AMXFP4_MOE is not compiled in. "
+                "Recompile with AMX-BF16 (HAVE_AMX) enabled."
+            )
+        return AMXFP4_MOE
+
     if forced == "amx":
         if not _HAS_MXFP4_SUPPORT:
             raise RuntimeError(
@@ -364,6 +404,18 @@ def _select_mxfp4_backend():
     if _HAS_AVX2_MXFP4_SUPPORT:
         return AVX2MXFP4_MOE
     return None
+
+
+def _select_amx_fp4_backend():
+    """AMXFP4: always the AMX-BF16 tile kernel; KT_AMXFP4_M_STEP=64 picks the
+    M_STEP=64 variant (smaller fp32 accumulator pool, more weight re-reads)."""
+    if not _HAS_AMX_FP4_SUPPORT:
+        raise RuntimeError(
+            "AMXFP4 backend (AMXFP4_MOE) is not compiled in. Rebuild kt_kernel_ext with AMX-BF16 enabled."
+        )
+    if os.getenv("KT_AMXFP4_M_STEP", "").strip() == "64" and AMXFP4_64_MOE is not None:
+        return AMXFP4_64_MOE
+    return AMXFP4_MOE
 
 
 def _select_mxfp8_backend():
@@ -404,6 +456,71 @@ def _select_mxfp8_backend():
     return None
 
 
+def _checkpoint_layer_candidates(
+    layer_idx: int, layer_key: Optional[str] = None
+) -> List[str]:
+    """Checkpoint bases probed for one MoE layer's routed experts.
+
+    ``layer_key`` overrides the legacy ``model.layers.{idx}`` family with an
+    explicit checkpoint namespace. DSpark draft stage N stores its experts under
+    ``mtp.{N}.ffn.experts``, so passing ``layer_key="mtp.N"`` is the only way to
+    avoid colliding with target layers 0..N. The legacy list is returned
+    unchanged when ``layer_key`` is unset.
+    """
+    if layer_key is not None:
+        # Draft stages: native key first, then the common HF "model." and VL
+        # "language_model.model." wrappers, matching the legacy probe order.
+        return [layer_key, f"model.{layer_key}", f"language_model.model.{layer_key}"]
+    return [
+        f"model.layers.{layer_idx}",
+        f"language_model.model.layers.{layer_idx}",
+        f"model.language_model.layers.{layer_idx}",
+    ]
+
+
+def _amxgguf_tp_part(full_inter: int, tp_size: int, tp_rank: int):
+    """Return ``(inter_off, inter_size)`` of this AMXGGUF TP rank's slice.
+
+    Mirrors ``iq_amx_moe::TpSplit`` of the C++ AMX-IQ MoE *exactly*: a GGUF
+    IQ2/IQ3 super-block covers 256 intermediate values and the packer works on
+    whole blocks, so an even ``2304 / 2 = 1152`` split is not representable
+    (4.5 blocks).  The intermediate dimension is therefore divided in 256-value
+    blocks -- 9 blocks over 2 ranks -> 5/4 blocks = 1280/1024 values -- with the
+    first ``blocks % tp_size`` ranks taking one extra block.  When the even
+    split already is a whole number of blocks it is kept unchanged (so
+    e.g. 2048/2 -> 1024/1024, not 5/3).
+
+    The local slice feeds ``MOEConfig.intermediate_size``; the full size is
+    kept in ``MOEConfig.source_intermediate_size`` so the C++ packer still
+    walks each ``down`` row with the checkpoint's row pitch.
+    """
+    if tp_size < 1 or not (0 <= tp_rank < tp_size):
+        raise ValueError(f"invalid CPU-expert TP layout: tp_rank={tp_rank}, tp_size={tp_size}")
+    if tp_size == 1:
+        return 0, int(full_inter)
+    if full_inter % 256 != 0:
+        raise ValueError(
+            f"AMXGGUF CPU-expert TP sharding needs an intermediate size that is "
+            f"a multiple of the 256-value GGUF block; got {full_inter}"
+        )
+    blocks = full_inter // 256
+    if blocks < tp_size:
+        raise ValueError(
+            f"AMXGGUF CPU-expert TP sharding needs at least tp_size={tp_size} "
+            f"256-value blocks, got {blocks} (intermediate={full_inter})"
+        )
+    uniform = full_inter // tp_size
+    if full_inter % tp_size == 0 and uniform % 256 == 0:
+        off = uniform * tp_rank
+        return off, uniform
+    base = blocks // tp_size
+    extra = blocks % tp_size
+    off = 0
+    for i in range(tp_rank):
+        off += (base + (1 if i < extra else 0)) * 256
+    return off, (base + (1 if tp_rank < extra else 0)) * 256
+
+
 class AMXMoEWrapper(BaseMoEWrapper):
     """
     AMX-based MoE wrapper implementation.
@@ -426,6 +543,7 @@ class AMXMoEWrapper(BaseMoEWrapper):
         max_deferred_experts_per_token: Optional[int] = None,
         method: str = "AMXINT4",
         numa_nodes: Optional[List[int]] = None,
+        layer_key: Optional[str] = None,
     ):
         """
         Initialize AMX MoE Wrapper.
@@ -447,6 +565,8 @@ class AMXMoEWrapper(BaseMoEWrapper):
             cpu_save: Whether to save weights to CPU memory
             max_deferred_experts_per_token: Number of experts per token to defer. Defaults to 0.
             method: AMX quantization method ("AMXINT4" or "AMXINT8")
+            layer_key: Optional checkpoint weight namespace (e.g. "mtp.0" for a
+                DSpark draft stage). None derives the prefix from layer_idx.
         """
         if method == "AMXINT4" and not _HAS_AMXINT4_SUPPORT:
             raise RuntimeError(
@@ -478,6 +598,9 @@ class AMXMoEWrapper(BaseMoEWrapper):
             method=method,
             numa_nodes=numa_nodes,
         )
+
+        # Optional checkpoint base override ("mtp.{stage}" for DSpark drafts).
+        self.layer_key = layer_key
 
         # AMX-specific: Check if we should load merged safetensor weights
         self.load_merged_weight = False
@@ -574,7 +697,9 @@ class AMXMoEWrapper(BaseMoEWrapper):
         down_scale_ptrs = []
 
         if self.load_merged_weight:
-            base_key = f"blk.{self.layer_idx}"
+            # DSpark draft stages have no ``blk.{idx}`` alias; their merged
+            # export keeps the checkpoint namespace (e.g. ``mtp.0``).
+            base_key = self.layer_key if self.layer_key is not None else f"blk.{self.layer_idx}"
             w = self.safetensor_loader.load_experts(base_key)
 
             self.gate_weights = w["gate"]
@@ -658,12 +783,34 @@ class AMXMoEWrapper(BaseMoEWrapper):
         if self.cpu_save:
             moe_config.save = True
             moe_config.load = False
-            base_key = f"model.layers.{self.layer_idx}"
-            try:
-                w = self.safetensor_loader.load_experts(base_key)
-            except (ValueError, KeyError):
-                base_key = f"model.language_model.layers.{self.layer_idx}"
-                w = self.safetensor_loader.load_experts(base_key)
+            if self.layer_key is not None:
+                _candidates = _checkpoint_layer_candidates(self.layer_idx, self.layer_key)
+                w = None
+                for base_key in _candidates:
+                    try:
+                        w = self.safetensor_loader.load_experts(base_key)
+                        logger.debug(
+                            "AMXMoEWrapper: layer_idx=%s using draft checkpoint "
+                            "namespace %r via candidate %r",
+                            self.layer_idx,
+                            self.layer_key,
+                            base_key,
+                        )
+                        break
+                    except (ValueError, KeyError):
+                        continue
+                if w is None:
+                    raise ValueError(
+                        f"No experts found for layer {self.layer_idx} "
+                        f"(layer_key={self.layer_key!r}) under any prefix: {_candidates}"
+                    )
+            else:
+                base_key = f"model.layers.{self.layer_idx}"
+                try:
+                    w = self.safetensor_loader.load_experts(base_key)
+                except (ValueError, KeyError):
+                    base_key = f"model.language_model.layers.{self.layer_idx}"
+                    w = self.safetensor_loader.load_experts(base_key)
 
             self.gate_proj = torch.cat(w["gate_weight"], dim=0).contiguous()
             self.up_proj = torch.cat(w["up_weight"], dim=0).contiguous()
@@ -724,19 +871,67 @@ class NativeMoEWrapper(BaseMoEWrapper):
         numa_nodes: Optional[List[int]] = None,
         swiglu_limit: float = 0.0,
         swiglu_alpha: float = 0.0,
+        layer_key: Optional[str] = None,
+        tp_rank: int = 0,
+        tp_size: int = 1,
     ):
         self._swiglu_alpha = float(swiglu_alpha)
+        # Cross-process tensor parallelism over the expert intermediate
+        # dimension.  tp_size == 1 keeps the historical single-process layout
+        # (every expert, full intermediate).  With tp_size > 1 this wrapper
+        # keeps *every* routed expert but only its intermediate slice (gate/up
+        # rows and down k-groups), so the per-process MoE output is a partial
+        # sum that the caller must all-reduce over the same TP group.
+        # Implemented by the AMXFP4 loader (inter/tp_size) and the AMXGGUF
+        # loader (256-value-block split, 5/4 blocks for 2304/tp2).
+        self.tp_rank = int(tp_rank)
+        self.tp_size = int(tp_size)
+        if self.tp_size < 1 or not (0 <= self.tp_rank < self.tp_size):
+            raise ValueError(
+                f"invalid CPU-expert TP layout: tp_rank={tp_rank}, tp_size={tp_size}"
+            )
+        if self.tp_size > 1:
+            if method not in ("AMXFP4", "AMXGGUF"):
+                raise NotImplementedError(
+                    f"CPU-expert TP sharding currently supports method='AMXFP4' "
+                    f"and method='AMXGGUF', got {method!r}"
+                )
+            if method == "AMXGGUF":
+                # AMXGGUF slices the *unsharded* GGUF tensors in 256-value
+                # intermediate blocks (5/4 blocks for 2304/tp2), so the local
+                # size is block-aligned but not necessarily inter/tp_size.
+                if not hasattr(MOEConfig, "source_intermediate_size"):
+                    raise RuntimeError(
+                        "this kt_kernel_ext build cannot shard AMXGGUF CPU "
+                        "experts across TP ranks (MOEConfig has no "
+                        "source_intermediate_size); rebuild kt_kernel_ext"
+                    )
+                _off, self.local_intermediate_size = _amxgguf_tp_part(
+                    moe_intermediate_size, self.tp_size, self.tp_rank
+                )
+            else:
+                if moe_intermediate_size % self.tp_size:
+                    raise ValueError(
+                        f"moe_intermediate_size={moe_intermediate_size} is not divisible "
+                        f"by tp_size={self.tp_size}"
+                    )
+                self.local_intermediate_size = moe_intermediate_size // self.tp_size
+        else:
+            self.local_intermediate_size = moe_intermediate_size
+        # Checkpoint base override: DSpark draft stage N keeps its experts under
+        # "mtp.N.ffn.experts", which is not reachable via model.layers.{idx}.
+        self.layer_key = layer_key
         # Defence in depth: reject swiglu_limit on methods whose native MoE
         # activation contract has not been validated.  The block-FP8 backend
         # shares the same MOEConfig/act_fn path as MXFP4/MXFP8 and is required
         # by GLM-5-Next's E4M3 + FP32 [128, 128] checkpoint format.
         # if the experts.py guard is bypassed (e.g., by a future caller
         # that constructs NativeMoEWrapper directly). Origin: kt-sglang 耦合.
-        if swiglu_limit != 0.0 and method not in ("FP8", "MXFP4", "MXFP8"):
+        if swiglu_limit != 0.0 and method not in ("FP8", "MXFP4", "MXFP8", "AMXFP4", "AMXGGUF"):
             raise ValueError(
                 f"NativeMoEWrapper received swiglu_limit={swiglu_limit} with "
                 f"method={method!r}; the clamp is supported only by "
-                "FP8/MXFP4/MXFP8. "
+                "FP8/MXFP4/MXFP8/AMXFP4/AMXGGUF. "
                 f"This indicates a missing guard in the caller."
             )
         if method == "RAWINT4" and not (
@@ -784,6 +979,11 @@ class NativeMoEWrapper(BaseMoEWrapper):
             )
         if method == "NVFP4" and not _HAS_AVX2_MXFP4_SUPPORT:
             raise RuntimeError("NVFP4 needs the AVX2 FP4 backend (AVX2MXFP4_MOE), which is not compiled in.")
+        if method == "AMXFP4" and not _HAS_AMX_FP4_SUPPORT:
+            raise RuntimeError(
+                "AMXFP4 (MXFP4 weights decoded in registers on AMX BF16 tiles) is not compiled in. "
+                "Rebuild kt_kernel_ext with AMX (KTRANSFORMERS_CPU_USE_AMX=ON)."
+            )
         if method == "MXFP4" and not (_HAS_MXFP4_SUPPORT or _HAS_AVX2_MXFP4_SUPPORT):
             raise RuntimeError(
                 "MXFP4 backend not available. Required ISA (any one of):\n"
@@ -832,6 +1032,10 @@ class NativeMoEWrapper(BaseMoEWrapper):
             swiglu_limit=swiglu_limit,
         )
 
+        # v1 layout limits first: fail before opening the 186 GiB GGUF mmap.
+        if method == "AMXGGUF":
+            self._validate_amxgguf_init()
+
         loader_key = (method, weight_path)
         cached_loader = NativeMoEWrapper._native_loader_cache
         loader = cached_loader[1]() if cached_loader is not None and cached_loader[0] == loader_key else None
@@ -859,14 +1063,56 @@ class NativeMoEWrapper(BaseMoEWrapper):
             return BF16SafeTensorLoader(weight_path)
         elif method in ("GPTQ_INT4", "SYCL_GPTQ_INT4"):
             return GPTQSafeTensorLoader(weight_path)
-        elif method == "MXFP4":
+        elif method in ("MXFP4", "AMXFP4"):
             return MXFP4SafeTensorLoader(weight_path)
         elif method == "NVFP4":
             return NVFP4SafeTensorLoader(weight_path)
         elif method == "MXFP8":
             return MXFP8SafeTensorLoader(weight_path)
+        elif method == "AMXGGUF":
+            # One GGUFLoader/mmap set per directory; zero-copy per-expert
+            # pointers for the AMX_IQ_MOE_TP packer.
+            return GGUFExpertLoader.get(weight_path)
         else:
             raise NotImplementedError(f"Unsupported method for NativeMoEWrapper: {method}")
+
+    def _validate_amxgguf_init(self) -> None:
+        """Fail loudly on the v1 AMXGGUF limitations (before any layer loads)."""
+        # tp_size > 1 IS supported as of P8: every rank keeps all 384 experts
+        # but loads only its 256-value-block intermediate slice (gate/up n rows,
+        # down k groups; the model's post-experts all-reduce sums the partials).
+        if self.tp_size > 1 and self.local_intermediate_size % 256:
+            raise ValueError(
+                f"AMXGGUF local intermediate size "
+                f"{self.local_intermediate_size} is not a whole number of "
+                f"256-value GGUF blocks (tp_rank={self.tp_rank}, "
+                f"tp_size={self.tp_size})"
+            )
+        if self.num_gpu_experts:
+            raise NotImplementedError(
+                f"AMXGGUF supports CPU-only routed experts "
+                f"(--kt-num-gpu-experts 0); this layer has "
+                f"{self.num_gpu_experts} GPU experts"
+            )
+        if self.max_deferred_experts_per_token:
+            raise NotImplementedError(
+                f"AMXGGUF does not support deferred experts yet "
+                f"(max_deferred_experts_per_token="
+                f"{self.max_deferred_experts_per_token}); set "
+                f"--kt-max-deferred-experts-per-token 0"
+            )
+        if self.swiglu_limit <= 0.0:
+            raise ValueError(
+                "AMXGGUF requires the DeepSeek-V4-Flash SwiGLU clamp "
+                "(swiglu_limit=10.0); got swiglu_limit="
+                f"{self.swiglu_limit}. Pass it through --kt-swiglu-limit / the "
+                "model's MoeRunnerConfig instead of disabling it."
+            )
+        if self._swiglu_alpha != 0.0:
+            raise ValueError(
+                "AMXGGUF uses the plain clamp-before-SiLU activation; "
+                f"swiglu_alpha={self._swiglu_alpha} is not supported"
+            )
 
     @staticmethod
     def force_release_loader():
@@ -885,10 +1131,19 @@ class NativeMoEWrapper(BaseMoEWrapper):
         down_proj: torch.Tensor,
         physical_to_logical_map_cpu: torch.Tensor,
     ):
+        if self.method == "AMXGGUF":
+            raise NotImplementedError(
+                "AMXGGUF loads routed experts directly from a GGUF directory "
+                "(weight_path) with zero-copy per-expert pointers; it does not "
+                "accept dequantized bf16 tensors."
+            )
         raise NotImplementedError("RAWINT4 wrapper expects pre-quantized safetensor weights.")
 
     def load_weights(self, physical_to_logical_map_cpu: torch.Tensor):
         import time
+
+        if self.method == "AMXGGUF":
+            return self._load_weights_amxgguf(physical_to_logical_map_cpu)
 
         loader = self.loader
         if loader is None:
@@ -912,21 +1167,27 @@ class NativeMoEWrapper(BaseMoEWrapper):
                     pass  # Advisory only; network filesystems may not support it.
 
         t0 = time.time()
-        _candidates = [
-            f"model.layers.{self.layer_idx}",
-            f"language_model.model.layers.{self.layer_idx}",
-            f"model.language_model.layers.{self.layer_idx}",
-        ]
+        _candidates = _checkpoint_layer_candidates(self.layer_idx, self.layer_key)
         try:
             weights = None
             for base_key in _candidates:
                 try:
                     weights = loader.load_experts(base_key)
+                    if self.layer_key is not None:
+                        logger.debug(
+                            "NativeMoEWrapper: layer_idx=%s loaded draft checkpoint "
+                            "namespace %r via candidate %r",
+                            self.layer_idx,
+                            self.layer_key,
+                            base_key,
+                        )
                     break
                 except (ValueError, KeyError):
                     continue
             if weights is None:
-                raise ValueError(f"No experts found for layer {self.layer_idx} under any prefix: {_candidates}")
+                raise ValueError(
+                    f"No experts found for layer {self.layer_idx} under any prefix: {_candidates}"
+                )
         finally:
             # Returned tensors own their storage through the native load and sync below.
             self.loader = None
@@ -941,6 +1202,48 @@ class NativeMoEWrapper(BaseMoEWrapper):
         self.gate_weights = weights["gate"]  # list of tensors
         self.up_weights = weights["up"]
         self.down_weights = weights["down"]
+
+        # Cross-process TP: keep only this rank's slice of every expert before
+        # the C++ packer runs.  The packer then divides the *local* intermediate
+        # size over the NUMA subpools exactly as in the single-process layout.
+        #   gate/up: [inter, hidden/2]  -> rows [rank*local, (rank+1)*local)
+        #   down:    [hidden, inter/2]  -> k-groups (row bytes) of the same range
+        #   scales:  [inter, hidden/32] / [hidden, inter/32] likewise
+        # The slices keep the checkpoint tensors' packed FP4 byte layout; a
+        # non-contiguous down slice is copied (one expert at a time) because the
+        # C++ loader walks rows with a fixed pitch.
+        if self.tp_size > 1:
+            local = self.local_intermediate_size
+            n0 = self.tp_rank * local
+            n1 = n0 + local
+            first_scale = weights["gate_scale"][0]
+            if first_scale.dim() != 2:
+                raise RuntimeError(
+                    "CPU-expert TP slicing expects 2-D MXFP4 scales, got "
+                    f"{tuple(first_scale.shape)}"
+                )
+            group_size = self.hidden_size // first_scale.shape[1]
+            if group_size * first_scale.shape[1] != self.hidden_size:
+                raise RuntimeError(
+                    "CPU-expert TP slicing could not infer the MXFP4 group size "
+                    f"from scale shape {tuple(first_scale.shape)} and hidden "
+                    f"{self.hidden_size}"
+                )
+            if local % group_size:
+                raise ValueError(
+                    f"local intermediate size {local} is not a multiple of the "
+                    f"MXFP4 group size {group_size}"
+                )
+            g0 = n0 // group_size
+            g1 = g0 + local // group_size
+            self.gate_weights = [w[n0:n1] for w in weights["gate"]]
+            self.up_weights = [w[n0:n1] for w in weights["up"]]
+            self.down_weights = [w[:, n0 // 2 : n1 // 2].contiguous() for w in weights["down"]]
+            weights["gate_scale"] = [s[n0:n1] for s in weights["gate_scale"]]
+            weights["up_scale"] = [s[n0:n1] for s in weights["up_scale"]]
+            weights["down_scale"] = [
+                s[:, g0:g1].contiguous() for s in weights["down_scale"]
+            ]
 
         # BF16 has no scales, others have scales
         if self.method == "BF16":
@@ -970,7 +1273,7 @@ class NativeMoEWrapper(BaseMoEWrapper):
                     self.up_scales = [t.to(torch.float32).contiguous() for t in weights["up_scale"]]
                     self.down_scales = [t.to(torch.float32).contiguous() for t in weights["down_scale"]]
                 assert self.gate_scales[0].dtype == torch.float32, "Expected float32 scales for FP8_PERCHANNEL"
-            elif self.method == "MXFP4":
+            elif self.method in ("MXFP4", "AMXFP4"):
                 # ue8m0 is losslessly representable in bf16 (8-bit exponent, 0 mantissa);
                 # the loader has already done that conversion.
                 assert self.gate_scales[0].dtype == torch.bfloat16, "Expected bf16 scales for MXFP4"
@@ -1004,7 +1307,7 @@ class NativeMoEWrapper(BaseMoEWrapper):
             self.num_experts,
             self.num_experts_per_tok,
             self.hidden_size,
-            self.moe_intermediate_size,
+            self.local_intermediate_size,
             self.gpu_experts_mask.data_ptr(),
         )
         moe_config.layer_idx = self.layer_idx
@@ -1021,11 +1324,13 @@ class NativeMoEWrapper(BaseMoEWrapper):
             "FP8",
             "MXFP4",
             "MXFP8",
+            "AMXFP4",
+            "AMXGGUF",
         ):
             raise ValueError(
                 f"NativeMoEWrapper.load_weights: swiglu_limit="
                 f"{self.swiglu_limit} with method={self.method!r}; clamp is "
-                f"only valid for FP8/MXFP4/MXFP8."
+                f"only valid for FP8/MXFP4/MXFP8/AMXFP4/AMXGGUF."
             )
         moe_config.swiglu_limit = self.swiglu_limit
 
@@ -1056,6 +1361,19 @@ class NativeMoEWrapper(BaseMoEWrapper):
                     f"{_AVXVNNI256_RAW_INT4_MAX_GROUP_SIZE}; AVX2 (AVX2RawInt4_MOE) is used as the final fallback."
                 )
             retain_source_weights = backend_cls is AVX2RawInt4_MOE
+            self.moe = backend_cls(moe_config)
+        elif self.method == "AMXFP4":
+            # MXFP4 weights kept packed and decoded to bf16 inside the AMX K loop.
+            group_size = self.hidden_size // self.gate_scales[0].shape[1]
+            if group_size != 32:
+                raise RuntimeError(
+                    f"AMXFP4 expects group_size 32, derived {group_size} from hidden_size="
+                    f"{self.hidden_size} and scale shape {tuple(self.gate_scales[0].shape)}."
+                )
+            moe_config.quant_config.bits = 4
+            moe_config.quant_config.group_size = group_size
+            moe_config.quant_config.zero_point = False
+            backend_cls = _select_amx_fp4_backend()
             self.moe = backend_cls(moe_config)
         elif self.method == "MXFP4":
             # MXFP4: E2M1 nibble-packed weights, ue8m0/bf16 per-32 group scale
@@ -1201,6 +1519,157 @@ class NativeMoEWrapper(BaseMoEWrapper):
             f"cpp_load_weights: {(t5-t4)*1000:.1f}ms, "
             f"cleanup: {(t6-t5)*1000:.1f}ms, "
             f"total: {(t6-t0)*1000:.1f}ms"
+        )
+
+    def _load_weights_amxgguf(self, physical_to_logical_map_cpu: torch.Tensor) -> None:
+        """Load one layer's routed experts straight from the GGUF mmap.
+
+        The Python side only builds the per-expert pointer table; the C++
+        ``AMX_IQ_MOE_TP::load_weights`` packs each expert's GGUF blocks into the
+        NUMA-local BufferB.  ``GGUFLoader`` stays cached (and pinned by this
+        wrapper) because the mmap must outlive the C++ load; it only reads the
+        pages once, inside ``load_weights_task`` + ``sync()``.
+
+        With ``tp_size > 1`` (P8 ``--kt-cpu-expert-tp shard``) every rank keeps
+        all routed experts but the per-expert pointers are offset into a
+        256-value-block intermediate slice (gate/up n rows, down k groups) and
+        the C++ config carries the local size plus the full source pitch.  Each
+        rank's output is then a partial sum the model all-reduces.
+        """
+        import time
+
+        t0 = time.time()
+        # Re-check the v1 limits: a caller may construct NativeMoEWrapper
+        # directly and skip the factory guards.  `_validate_amxgguf_init` ran in
+        # __init__; tp/gpu/deferred/swiglu are immutable after that, so only the
+        # GGUF-format-dependent validation happens below.
+        if self.num_gpu_experts or self.max_deferred_experts_per_token:
+            self._validate_amxgguf_init()
+
+        loader = self.loader
+        if loader is None:
+            loader = NativeMoEWrapper._create_loader(self.method, self.weight_path)
+            self.loader = loader
+        if not isinstance(loader, GGUFExpertLoader):
+            raise RuntimeError(
+                f"AMXGGUF needs a GGUFExpertLoader, got {type(loader).__name__}"
+            )
+
+        full_inter = int(self.moe_intermediate_size)
+        layer = loader.load_layer(
+            self.layer_idx,
+            num_experts=self.num_experts,
+            hidden_size=self.hidden_size,
+            intermediate_size=full_inter,
+        )
+        # Cross-process CPU-expert TP: keep every routed expert, but only this
+        # rank's 256-value-block intermediate slice.  Offsets the zero-copy
+        # per-expert pointers; no tensor data is copied.  The C++ MoE then gets
+        # the *local* intermediate size and the full source pitch.
+        if self.tp_size > 1:
+            inter_off, local_inter = _amxgguf_tp_part(
+                full_inter, self.tp_size, self.tp_rank
+            )
+            if local_inter != self.local_intermediate_size:
+                raise RuntimeError(
+                    f"AMXGGUF TP slice mismatch: __init__ set local intermediate "
+                    f"{self.local_intermediate_size}, loader computed {local_inter}"
+                )
+            layer = loader.shard_layer_intermediate(layer, inter_off, local_inter)
+            print(
+                f"[NativeMoEWrapper Layer {self.layer_idx}] AMXGGUF TP shard "
+                f"{self.tp_rank}/{self.tp_size}: intermediate "
+                f"[{inter_off}, {inter_off + local_inter}) of {full_inter} "
+                f"({local_inter} = {local_inter // 256} x 256-value blocks, "
+                f"gate/up n rows + down k groups)",
+                flush=True,
+            )
+        else:
+            local_inter = full_inter
+        t1 = time.time()
+
+        gate_type = int(layer["gate_type"])
+        up_type = int(layer["up_type"])
+        down_type = int(layer["down_type"])
+        if gate_type != up_type:
+            raise ValueError(
+                f"AMXGGUF layer {self.layer_idx}: gate type {gate_type} != up "
+                f"type {up_type}; no bound AMX-IQ MoE covers this mix"
+            )
+        binding = _AMXIQ_MOE_BINDINGS.get((gate_type, down_type))
+        if binding is None:
+            raise NotImplementedError(
+                f"AMXGGUF layer {self.layer_idx}: no AMX-IQ MoE binding for "
+                f"(gate/up={gate_type}, down={down_type}); supported pairs: "
+                f"{sorted(_AMXIQ_MOE_BINDING_NAMES.items())}. Rebuild "
+                f"kt_kernel_ext with the P2a AMXIQ_MOE_* bindings."
+            )
+
+        # Identity in natural expert order: the C++ side applies
+        # physical_to_logical_map when it indexes these lists.
+        moe_config = MOEConfig(
+            self.num_experts,
+            self.num_experts_per_tok,
+            self.hidden_size,
+            local_inter,
+            self.gpu_experts_mask.data_ptr(),
+        )
+        # Full checkpoint intermediate size for the *source row pitch* of the
+        # down projection.  The per-expert pointers are already offset into this
+        # rank's slice, so the packer must not infer the pitch from
+        # (local) intermediate_size.  0 = unsharded (pitch == intermediate_size).
+        if self.tp_size > 1:
+            moe_config.source_intermediate_size = full_inter
+        moe_config.layer_idx = self.layer_idx
+        moe_config.pool = self.cpu_infer.backend_
+        moe_config.max_len = self.chunked_prefill_size
+        moe_config.quant_config.bits = 4
+        moe_config.quant_config.group_size = 32
+        moe_config.quant_config.zero_point = False
+        moe_config.gate_type = gate_type
+        moe_config.up_type = up_type
+        moe_config.down_type = down_type
+        # V4-Flash clamp-before-SiLU; read by act_fn from MOEConfig.
+        moe_config.swiglu_limit = float(self.swiglu_limit)
+        moe_config.gate_projs = [layer["gate"]["ptrs"]]
+        moe_config.up_projs = [layer["up"]["ptrs"]]
+        moe_config.down_projs = [layer["down"]["ptrs"]]
+        self.moe = binding(moe_config)
+        t2 = time.time()
+
+        ids = torch.arange(self.num_experts, dtype=torch.int64)
+        # Production call pattern: load_weights_task's Args keeps the C++ layer
+        # (and the Python objects it references) alive for the process lifetime,
+        # which is exactly what a serving run wants -- every layer stays
+        # resident.  A test that must release a layer has to use the
+        # synchronous `moe.load_weights()` instead (see P2a).
+        self.cpu_infer.submit(self.moe.load_weights_task(ids.data_ptr()))
+        self.cpu_infer.sync()
+        t3 = time.time()
+
+        # Keep the uint8 views (and therefore the mmap) referenced for the
+        # lifetime of this wrapper.  The C++ packer has already consumed them,
+        # but keeping them documents the ownership and protects a late reload.
+        self._gguf_layer = layer
+        self._gguf_ids = ids
+
+        # Bytes of GGUF source this layer (or shard) reads: gate/up rows *
+        # hidden-row pitch + down rows * local-k row pitch.  For tp_size == 1
+        # this equals sum(expert_stride) * num_experts.
+        gu_row_bytes = layer["gate"]["row_bytes"]
+        dn = layer["down"]
+        dn_local_row_bytes = local_inter // dn["block_values"] * dn["block_bytes"]
+        packed_bytes = (
+            2 * local_inter * gu_row_bytes + self.hidden_size * dn_local_row_bytes
+        ) * self.num_experts
+        print(
+            f"[NativeMoEWrapper Layer {self.layer_idx}] AMXGGUF "
+            f"{GGUFExpertLoader.GGML_TYPE_NAMES.get(gate_type, gate_type)}"
+            f"+{GGUFExpertLoader.GGML_TYPE_NAMES.get(down_type, down_type)} "
+            f"binding={_AMXIQ_MOE_BINDING_NAMES[(gate_type, down_type)]} "
+            f"raw={packed_bytes / 2**30:.3f}GiB "
+            f"probe: {(t1-t0)*1000:.1f}ms, create_moe: {(t2-t1)*1000:.1f}ms, "
+            f"cpp_load: {(t3-t2)*1000:.1f}ms, total: {(t3-t0)*1000:.1f}ms"
         )
 
     def submit_write_weight_scale_to_buffer(

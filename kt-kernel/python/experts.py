@@ -41,6 +41,8 @@ INFERENCE_METHODS = frozenset(
         "GPTQ_INT4",  # GPTQ INT4
         "SYCL_GPTQ_INT4",  # GPTQ INT4 experts on a SYCL device
         "MXFP4",  # MXFP4 (E2M1 nibble + ue8m0 group scale, e.g. DeepSeek-V4-Flash routed experts)
+        "AMXFP4",  # MXFP4 weights consumed directly by AMX BF16 tiles (decode in registers)
+        "AMXGGUF",  # GGUF IQ2/IQ3/MXFP4 routed experts straight from a GGUF directory (AMX-IQ MoE)
         "NVFP4",  # NVFP4 (E2M1 nibble + e4m3 per-16 block scale x per-tensor global, ModelOpt)
         "MXFP8",  # MXFP8 (E4M3fn byte + ue8m0 group scale, e.g. MiniMax-M3-Preview)
         "LLAMAFILE",  # GGUF format
@@ -161,6 +163,17 @@ class KTMoEWrapper:
         # MiniMax M3 swigluoai sigmoid alpha. 0.0 = standard silu (default).
         # Non-zero triggers gate * sigmoid(gate * alpha) * (up + 1) in act_fn.
         swiglu_alpha: float = 0.0,
+        # Checkpoint weight namespace override (e.g. "mtp.0" for a DSpark draft
+        # stage, whose experts live under "mtp.{stage}.ffn.experts" instead of
+        # "model.layers.{layer_idx}.ffn.experts"). None keeps the legacy
+        # layer_idx-derived probing.
+        layer_key: Optional[str] = None,
+        # Cross-process tensor parallelism over the expert intermediate
+        # dimension (NativeMoEWrapper AMXFP4 / AMXGGUF): this wrapper owns only
+        # its intermediate slice of every routed expert and its output is a
+        # partial sum that the caller all-reduces over the TP group.
+        tp_rank: int = 0,
+        tp_size: int = 1,
     ):
         """
         Factory method to create the appropriate backend implementation.
@@ -190,6 +203,9 @@ class KTMoEWrapper:
             max_cache_depth: Maximum forward cache depth (SFT only)
             group_size: Quantization group size (SFT K-Group methods only)
             zero_point: Use zero point quantization (SFT K-Group methods only)
+            layer_key: Optional checkpoint weight namespace for the expert
+                tensors (e.g. "mtp.0" for DSpark draft stage 0). None derives
+                the prefix from layer_idx.
 
         Returns:
             BaseMoEWrapper for inference mode, BaseSFTMoEWrapper for SFT mode
@@ -233,6 +249,9 @@ class KTMoEWrapper:
                 numa_nodes=numa_nodes,
                 swiglu_limit=swiglu_limit,
                 swiglu_alpha=swiglu_alpha,
+                layer_key=layer_key,
+                tp_rank=tp_rank,
+                tp_size=tp_size,
             )
         else:  # mode == "sft"
             _swiglu_clamp_methods = ("MXFP4_SFT", "RAWINT4_SFT", "AMXINT4_KGroup_SFT")
@@ -263,6 +282,7 @@ class KTMoEWrapper:
                 zero_point=zero_point,
                 full_weight_grad=full_weight_grad,
                 swiglu_limit=swiglu_limit,
+                layer_key=layer_key,
             )
 
     # Forward static methods to the base class
@@ -334,6 +354,9 @@ def _create_inference_wrapper(
     numa_nodes: Optional[List[int]] = None,
     swiglu_limit: float = 0.0,
     swiglu_alpha: float = 0.0,
+    layer_key: Optional[str] = None,
+    tp_rank: int = 0,
+    tp_size: int = 1,
 ) -> BaseMoEWrapper:
     """
     Create an inference wrapper based on the method.
@@ -355,8 +378,10 @@ def _create_inference_wrapper(
         "GPTQ_INT4",
         "SYCL_GPTQ_INT4",
         "MXFP4",
+        "AMXFP4",
         "NVFP4",
         "MXFP8",
+        "AMXGGUF",
     ]:
         backend_cls = NativeMoEWrapper
     elif method == "LLAMAFILE":
@@ -378,19 +403,44 @@ def _create_inference_wrapper(
     # validates the GGUF tensor types while loading and applies the clamp in its
     # scalar/NEON-independent activation step.
     extra_kwargs = {}
-    if method in ("FP8", "MXFP4", "MXFP8", "LLAMAFILE"):
+    if method in ("FP8", "MXFP4", "AMXFP4", "MXFP8", "LLAMAFILE", "AMXGGUF"):
         extra_kwargs["swiglu_limit"] = swiglu_limit
         extra_kwargs["swiglu_alpha"] = swiglu_alpha
     elif swiglu_limit != 0.0:
         raise ValueError(
             f"swiglu_limit={swiglu_limit} is only supported on "
-            "method='FP8'/'MXFP4'/'MXFP8'/'LLAMAFILE', "
+            "method='FP8'/'MXFP4'/'MXFP8'/'AMXFP4'/'LLAMAFILE'/'AMXGGUF', "
             f"got method={method!r} (backend={backend_cls.__name__}). This "
             f"usually means SGLANG_DSV4_2604_SUBMODE=2604B is set in the "
             f"environment while the current launch does not actually use "
-            "FP8/MXFP4/MXFP8/LLAMAFILE weights — either unset the env or select a "
-            "matching --kt-method."
+            "FP8/MXFP4/MXFP8/LLAMAFILE/AMXGGUF weights — either unset the env or "
+            "select a matching --kt-method."
         )
+    # Draft checkpoints (e.g. DSpark's mtp.{stage}) are not reachable through
+    # model.layers.{idx}; only the native/AMX loaders know how to probe an
+    # explicit checkpoint namespace, so forward it to those and reject it
+    # elsewhere instead of silently loading the wrong (target-layer) experts.
+    if layer_key is not None:
+        if backend_cls in (AMXMoEWrapper, NativeMoEWrapper):
+            extra_kwargs["layer_key"] = layer_key
+        else:
+            raise NotImplementedError(
+                f"layer_key={layer_key!r} is not supported by inference method "
+                f"{method!r} (backend {backend_cls.__name__})"
+            )
+    # Cross-process CPU-expert TP is implemented by NativeMoEWrapper's AMXFP4
+    # loader (intermediate/tp_size) and AMXGGUF loader (256-value-block
+    # intermediate split).  Both keep every routed expert and return a partial
+    # sum.  Do not silently replicate: an unsupported backend must fail loudly
+    # rather than compute a wrong (unsharded) partial sum.
+    if tp_size != 1:
+        if backend_cls is not NativeMoEWrapper:
+            raise NotImplementedError(
+                f"CPU-expert TP sharding is not supported by inference method "
+                f"{method!r} (backend {backend_cls.__name__})"
+            )
+        extra_kwargs["tp_rank"] = tp_rank
+        extra_kwargs["tp_size"] = tp_size
     return backend_cls(
         layer_idx=layer_idx,
         num_experts=num_experts,
@@ -430,9 +480,14 @@ def _create_sft_wrapper(
     zero_point: bool,
     full_weight_grad: bool = False,
     swiglu_limit: float = 0.0,
+    layer_key: Optional[str] = None,
 ):
     """
     Create an SFT wrapper based on the method.
+
+    ``layer_key`` is accepted for signature parity with the inference path but
+    is unused: SFT adapters are addressed by ``layer_idx`` through their own
+    LoRA checkpoint loader, so callers pass None.
 
     Args:
         See KTMoEWrapper.__new__ for parameter descriptions.

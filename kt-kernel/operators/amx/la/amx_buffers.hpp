@@ -97,6 +97,89 @@ struct BufferAImpl {
     }
   }
 
+  /// Token-level INT8 quantisation for kernels with K::TOKEN_LEVEL_A (AMXINT4
+  /// prefill).  `src` is the qlen x k bf16 activation matrix, `q` receives the
+  /// int8 rows (pitch k) and `scales` the per-token `d`.
+  ///
+  /// This is exactly the arithmetic from_mat() applies to one gathered row:
+  /// same 32-wide bf16->fp32 conversion, same two-accumulator abs-max and
+  /// _mm512_reduce_max_ps order, `d = amax / 127`, then `round(x * (1/d))` with
+  /// the same four 16-lane cvtps/cvtsepi32 chunks per K_STEP.  Because the
+  /// gathered copy from_mat() used to read is a byte-for-byte memcpy of the
+  /// same token row, the resulting scale and int8 values are bit-identical; the
+  /// MoE driver then only has to gather the int8 bytes per expert
+  /// (from_int8_rows) instead of re-quantising the row topk times.
+  static void quantize_tokens(int8_t* q, float* scales, const ggml_bf16_t* src, int rows, int k) {
+    for (int r = 0; r < rows; r++) {
+      const ggml_bf16_t* row = src + (size_t)r * k;
+      __m512 amax_v0 = _mm512_setzero_ps();
+      __m512 amax_v1 = _mm512_setzero_ps();
+      for (int j = 0; j < k; j += 32) {
+        __m512 f0, f1;
+        avx512_32xbf16_to_32xfp32((__m512i*)(row + j), &f0, &f1);
+        amax_v0 = vector_abs_max(amax_v0, f0);
+        amax_v1 = vector_abs_max(amax_v1, f1);
+      }
+      amax_v0 = vector_abs_max(amax_v0, amax_v1);
+      float amax = _mm512_reduce_max_ps(amax_v0);
+      scales[r] = amax / ((1 << 7) - 1);
+    }
+    for (int r = 0; r < rows; r++) {
+      const ggml_bf16_t* row = src + (size_t)r * k;
+      int8_t* dst_row = q + (size_t)r * k;
+      // Bit-exact with from_mat(): force an IEEE single-precision reciprocal
+      // (DIVSS) instead of letting -freciprocal-math/loop hoisting pick an
+      // approximate sequence.  A 1-ULP difference in 1/d flips the
+      // _mm512_cvtps_epi32 rounding of exact INT8 half-way ties (63.5 -> 63/64).
+      const float d = scales[r];
+      const __m128 inv = _mm_div_ss(_mm_set_ss(1.0f), _mm_set_ss(d));
+      __m512 id = _mm512_set1_ps(d != 0.0f ? _mm_cvtss_f32(inv) : 0.0f);
+      for (int j = 0; j < k; j += K_STEP) {
+        int8_t* dst = dst_row + j;
+        __m512 f0, f1, f2, f3;
+        avx512_32xbf16_to_32xfp32((__m512i*)(row + j), &f0, &f1);
+        avx512_32xbf16_to_32xfp32((__m512i*)(row + j) + 1, &f2, &f3);
+        __m512i i0 = _mm512_cvtps_epi32(_mm512_mul_ps(f0, id));
+        __m512i i1 = _mm512_cvtps_epi32(_mm512_mul_ps(f1, id));
+        __m512i i2 = _mm512_cvtps_epi32(_mm512_mul_ps(f2, id));
+        __m512i i3 = _mm512_cvtps_epi32(_mm512_mul_ps(f3, id));
+        __m128i s0 = _mm512_cvtsepi32_epi8(i0);
+        __m128i s1 = _mm512_cvtsepi32_epi8(i1);
+        __m128i s2 = _mm512_cvtsepi32_epi8(i2);
+        __m128i s3 = _mm512_cvtsepi32_epi8(i3);
+        _mm_store_si128((__m128i*)dst, s0);
+        _mm_store_si128((__m128i*)(dst + 16), s1);
+        _mm_store_si128((__m128i*)(dst + 32), s2);
+        _mm_store_si128((__m128i*)(dst + 48), s3);
+      }
+    }
+  }
+
+  /// Gather pre-quantised token rows (produced by quantize_tokens) into the
+  /// k-tiled A layout.  Pure data movement: 64 int8 bytes per K_STEP and row,
+  /// landing at the same address from_mat() would have written.
+  void from_int8_rows(const int8_t* src, const float* scales, const int* token_ids, int m) {
+    assert(m <= max_m);
+    int m_block_size = (m + M_STEP - 1) / M_STEP * M_STEP;
+    for (int m_begin = 0; m_begin < m; m_begin += M_STEP) {
+      const int rows = std::min(M_STEP, m - m_begin);
+      for (int i = 0; i < rows; i++) {
+        d[m_begin + i] = scales[token_ids[m_begin + i]];
+      }
+      for (int k_block_begin = 0; k_block_begin < k; k_block_begin += K_BLOCK) {
+        const int k_block_size = std::min(K_BLOCK, k - k_block_begin);
+        int8_t* base = a + k_block_begin * m_block_size + m_begin * k_block_size;
+        for (int k_begin = 0; k_begin < k_block_size; k_begin += K_STEP) {
+          int8_t* dst = base + k_begin * M_STEP;
+          for (int i = 0; i < rows; i++) {
+            const int8_t* src_row = src + (size_t)token_ids[m_begin + i] * k + k_block_begin + k_begin;
+            _mm512_storeu_si512((void*)(dst + i * K_STEP), _mm512_loadu_si512((const void*)src_row));
+          }
+        }
+      }
+    }
+  }
+
   int8_t* get_submat(int m, int k, int m_begin, int k_begin) {
     int m_block_size = (m + M_STEP - 1) / M_STEP * M_STEP;
     int k_block_begin = k_begin / K_BLOCK * K_BLOCK;
@@ -511,18 +594,31 @@ struct BufferBInt4Impl {
   static const int B_K_STEP = 2 * K_STEP;
   static constexpr bool SCALE = true;
 
-  static size_t required_size(int n, int k) { return sizeof(int8_t) * n * k / 2 + sizeof(float) * n; }
+  /// B tiles are laid out with a K pitch of B_K_STEP (128) because each packed
+  /// byte holds two 64-wide K_STEP halves (low nibble = first half, high nibble
+  /// = second half).  K only has to be a multiple of K_STEP (64): the last
+  /// 64-wide half tile of a K-tail (e.g. K=576 for inter=2304/tp=4) is padded
+  /// with zeros and the GEMM kernels skip the matching high-nibble tile.
+  /// k % B_K_STEP == 0 gives k_pad == k, i.e. the historical layout.
+  static int padded_k(int k) { return (k + B_K_STEP - 1) / B_K_STEP * B_K_STEP; }
+
+  int k_pad;
+
+  static size_t required_size(int n, int k) {
+    return sizeof(int8_t) * n * padded_k(k) / 2 + sizeof(float) * n;
+  }
 
   BufferBInt4Impl(int n, int k, void* ptr) : n(n), k(k) {
     assert(reinterpret_cast<intptr_t>(ptr) % 64 == 0);
     assert(n % N_STEP == 0);
-    assert(k % B_K_STEP == 0);
-    if (n % N_STEP || k % B_K_STEP) {
-      printf("n: %d, k: %d, N_STEP: %d, B_K_STEP: %d\n", n, k, N_STEP, B_K_STEP);
-      throw std::runtime_error("n or k is not aligned to N_STEP or B_K_STEP");
+    assert(k % K_STEP == 0);
+    if (n % N_STEP || k % K_STEP) {
+      printf("n: %d, k: %d, N_STEP: %d, K_STEP: %d\n", n, k, N_STEP, K_STEP);
+      throw std::runtime_error("n or k is not aligned to N_STEP or K_STEP");
     }
+    k_pad = padded_k(k);
     b = reinterpret_cast<dt*>(ptr);
-    d = reinterpret_cast<float*>(offset_pointer(b, n * k / 2));
+    d = reinterpret_cast<float*>(offset_pointer(b, n * k_pad / 2));
   }
 
   static __m128i round_4bit_s8(__m128i x) {
@@ -556,13 +652,18 @@ struct BufferBInt4Impl {
     // Phase 2: quantize and pack
     for (int n_begin = 0; n_begin < n_block_size; n_begin += N_STEP) {
       for (int k_block_begin = 0; k_block_begin < k; k_block_begin += K_BLOCK) {
-        int k_block_size = std::min(K_BLOCK, k - k_block_begin);
-        for (int k_begin = 0; k_begin < k_block_size; k_begin += B_K_STEP) {
+        int k_block_real = std::min(K_BLOCK, k - k_block_begin);
+        int k_block_pad = padded_k(k_block_real);
+        const size_t tile_base = (size_t)n_block_begin * k_pad + (size_t)k_block_begin * n_block_size +
+                                 (size_t)n_begin * k_block_pad;
+        for (int k_begin = 0; k_begin < k_block_pad; k_begin += B_K_STEP) {
+          // High nibble holds the second K_STEP-wide half tile.  It only exists
+          // when that half still lies inside the real (unpadded) K; otherwise
+          // it is K-tail padding and stays zero.
+          const bool has_hi = k_block_begin + k_begin + K_STEP < k;
           for (int i = 0; i < N_STEP; i++) {
             __m512 id = _mm512_set1_ps(d[n_block_begin + n_begin + i] ? 1.0f / d[n_block_begin + n_begin + i] : 0.0f);
-            dt* dst = offset_pointer(b, (n_block_begin * k + k_block_begin * n_block_size + n_begin * k_block_size +
-                                         k_begin * N_STEP + i * B_K_STEP) /
-                                            2);
+            dt* dst = offset_pointer(b, (tile_base + k_begin * N_STEP + i * B_K_STEP) / 2);
             {
               __m512 f0, f1, f2, f3;
               avx512_32xbf16_to_32xfp32((__m512i*)(src_data + (n_begin + i) * src_stride + k_block_begin + k_begin),
@@ -587,7 +688,9 @@ struct BufferBInt4Impl {
               _mm_store_si128((__m128i*)(offset_pointer(dst, 48)), s3);
             }
 
-            {
+            // Second half tile: only when it is still inside the real K.  On a
+            // K-tail the low-nibble store above already zeroed the high nibble.
+            if (has_hi) {
               __m512 f0, f1, f2, f3;
               avx512_32xbf16_to_32xfp32((__m512i*)(src_data + (n_begin + i) * src_stride + k_block_begin + k_begin) + 2,
                                         &f0, &f1);
@@ -615,12 +718,9 @@ struct BufferBInt4Impl {
                               _mm_or_si128(_mm_loadu_si128((__m128i*)(offset_pointer(dst, 48))), s3));
             }
           }
-          transpose_16x16_32bit((__m512i*)(offset_pointer(
-              b, (n_block_begin * k + k_block_begin * n_block_size + n_begin * k_block_size + k_begin * N_STEP) / 2)));
+          transpose_16x16_32bit((__m512i*)offset_pointer(b, (tile_base + k_begin * N_STEP) / 2));
           transpose_16x16_32bit(
-              (__m512i*)(offset_pointer(b, (n_block_begin * k + k_block_begin * n_block_size + n_begin * k_block_size +
-                                            k_begin * N_STEP + TILE_N * B_K_STEP) /
-                                               2)));
+              (__m512i*)offset_pointer(b, (tile_base + k_begin * N_STEP + TILE_N * B_K_STEP) / 2));
         }
       }
     }
@@ -695,11 +795,17 @@ struct BufferBInt4Impl {
 
     for (int n_begin = 0; n_begin < n_block_size; n_begin += N_STEP) {
       for (int k_block_begin = 0; k_block_begin < k; k_block_begin += K_BLOCK) {
-        int k_block_size = std::min(K_BLOCK, k - k_block_begin);
-        for (int k_begin = 0; k_begin < k_block_size; k_begin += B_K_STEP) {
+        int k_block_real = std::min(K_BLOCK, k - k_block_begin);
+        int k_block_pad = padded_k(k_block_real);
+        const size_t tile_base = (size_t)n_block_begin * k_pad + (size_t)k_block_begin * n_block_size +
+                                 (size_t)n_begin * k_block_pad;
+        for (int k_begin = 0; k_begin < k_block_pad; k_begin += B_K_STEP) {
+          // A K-tail leaves the last high-nibble half tile as padding: the low
+          // half is always real (K is a multiple of K_STEP), the high half is
+          // only written back when it lies inside the real K.
+          const bool has_hi = k_block_begin + k_begin + K_STEP < k;
           // Source tile address (byte offset, /2 because INT4)
-          uint8_t* tile_src = (uint8_t*)offset_pointer(
-              b, (n_block_begin * k + k_block_begin * n_block_size + n_begin * k_block_size + k_begin * N_STEP) / 2);
+          uint8_t* tile_src = (uint8_t*)offset_pointer(b, (tile_base + k_begin * N_STEP) / 2);
 
           // Copy tile and reverse VNNI transpose (self-inverse)
           memcpy(tile_copy, tile_src, N_STEP * B_K_STEP / 2);
@@ -726,11 +832,13 @@ struct BufferBInt4Impl {
               avx512_32xfp32_to_32xbf16(&lo0_f, &lo1_f, (__m512i*)(dst_first + j));
 
               // High nibble → second half values
-              __m128i hi0 = _mm_shuffle_epi8(sign_lut, _mm_and_si128(_mm_srli_epi16(packed0, 4), nibble_mask));
-              __m128i hi1 = _mm_shuffle_epi8(sign_lut, _mm_and_si128(_mm_srli_epi16(packed1, 4), nibble_mask));
-              __m512 hi0_f = _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(hi0)), vs);
-              __m512 hi1_f = _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(hi1)), vs);
-              avx512_32xfp32_to_32xbf16(&hi0_f, &hi1_f, (__m512i*)(dst_second + j));
+              if (has_hi) {
+                __m128i hi0 = _mm_shuffle_epi8(sign_lut, _mm_and_si128(_mm_srli_epi16(packed0, 4), nibble_mask));
+                __m128i hi1 = _mm_shuffle_epi8(sign_lut, _mm_and_si128(_mm_srli_epi16(packed1, 4), nibble_mask));
+                __m512 hi0_f = _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(hi0)), vs);
+                __m512 hi1_f = _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(hi1)), vs);
+                avx512_32xfp32_to_32xbf16(&hi0_f, &hi1_f, (__m512i*)(dst_second + j));
+              }
             }
           }
         }
@@ -744,9 +852,9 @@ struct BufferBInt4Impl {
     int n_block_size = std::min(N_BLOCK, n - n_block_begin);
     int k_block_begin = k_begin / K_BLOCK * K_BLOCK;
     k_begin -= k_block_begin;
-    int k_block_size = std::min(K_BLOCK, k - k_block_begin);
+    int k_block_pad = padded_k(std::min(K_BLOCK, k - k_block_begin));
     return offset_pointer(
-        b, (n_block_begin * k + k_block_begin * n_block_size + n_begin * k_block_size + k_begin * N_STEP) / 2);
+        b, (n_block_begin * k_pad + k_block_begin * n_block_size + n_begin * k_block_pad + k_begin * N_STEP) / 2);
   }
 
   float* get_scale(int n, int n_begin) { return d + n_begin; }

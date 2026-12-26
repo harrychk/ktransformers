@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <memory>
 #include <mutex>
+#include <type_traits>
 #include <vector>
 
 #include "amx_buffers.hpp"
@@ -1570,6 +1571,17 @@ struct GemmKernel224Int4 {
   static constexpr int N_STEP = TILE_N * 2;
   static constexpr int K_STEP = TILE_K;
 
+  /// Token-level A contraction (AMXINT4 prefill only): the same activation row
+  /// is fed to topk experts, so quantising it once in the MoE driver and only
+  /// gathering the int8 bytes is bit-identical to quantising the gathered bf16
+  /// copy once per expert (see AMX_MOE_BASE::forward_prefill).  The other
+  /// kernels leave this undefined and keep the old path.
+  static constexpr bool TOKEN_LEVEL_A = true;
+  /// Fused down epilogue: apply_scale_to_bf16() writes the down projection's
+  /// bf16 output directly, skipping the separate fp32 C -> bf16 pass
+  /// (BufferC::to_mat).  Same arithmetic and bf16 conversion as the old path.
+  static constexpr bool FUSED_DOWN_BF16 = true;
+
   // static inline const int N_BLOCK = 256;
   static inline const int N_BLOCK = 128;
   // static inline const int N_BLOCK = 64;
@@ -1746,64 +1758,102 @@ struct GemmKernel224Int4 {
     }
 
     for (int k_begin = 0; k_begin < K::K_BLOCK && k_block_begin + k_begin < k; k_begin += K::BufferB::B_K_STEP) {
+      // A K-tail (K not a multiple of B_K_STEP) stores the last high-nibble half
+      // tile as zero padding and leaves it out of the reduction.
+      const bool has_hi = k_block_begin + k_begin + K::K_STEP < k;
       int32_t* a32_lo = (int32_t*)ba->get_submat(m, k, m_begin, k_block_begin + k_begin);
-      int32_t* a32_hi = (int32_t*)ba->get_submat(m, k, m_begin, k_block_begin + k_begin + K::K_STEP);
+      int32_t* a32_hi =
+          has_hi ? (int32_t*)ba->get_submat(m, k, m_begin, k_block_begin + k_begin + K::K_STEP) : nullptr;
       __m512i* b512 = (__m512i*)bb->get_submat(n, k, n_begin, k_block_begin + k_begin);
       for (int m_i = 0; m_i < m_block_end; m_i++) {
         for (int k_i = 0; k_i < 16; k_i++) {
           __m512i ma_lo = _mm512_set1_epi32(a32_lo[m_i * 16 + k_i]);
-          __m512i ma_hi = _mm512_set1_epi32(a32_hi[m_i * 16 + k_i]);
           for (int n_i = 0; n_i < 2; n_i++) {
             __m512i b512_lo = _mm512_slli_epi32(_mm512_and_si512(K::lo_mask(), b512[n_i * 16 + k_i]), 4);
             c512[m_i * 2 + n_i] = _mm512_dpbssd_epi32(c512[m_i * 2 + n_i], ma_lo, b512_lo);
-            __m512i b512_hi = _mm512_and_si512(K::hi_mask(), b512[n_i * 16 + k_i]);
-            c512[m_i * 2 + n_i] = _mm512_dpbssd_epi32(c512[m_i * 2 + n_i], ma_hi, b512_hi);
+            if (has_hi) {
+              __m512i ma_hi = _mm512_set1_epi32(a32_hi[m_i * 16 + k_i]);
+              __m512i b512_hi = _mm512_and_si512(K::hi_mask(), b512[n_i * 16 + k_i]);
+              c512[m_i * 2 + n_i] = _mm512_dpbssd_epi32(c512[m_i * 2 + n_i], ma_hi, b512_hi);
+            }
           }
         }
       }
     }
   }
+  /// Decode one 2KB packed INT4 B chunk (32 n rows x 64 packed K bytes) into
+  /// the four int8 B tiles run_tile() consumes, in a single pass over the
+  /// packed bytes: lo0/lo1 are the low nibbles (K 0..63) of the two 16-row n
+  /// halves, hi0/hi1 the high nibbles (K 64..127).  load_b_lo()+load_b_hi()
+  /// read the same 2KB twice; this reads it once and writes each output tile
+  /// once.  The masks/shifts are the exact loads of load_b_lo/load_b_hi.
+  static void decode_b(const int8_t* b, size_t ldb, int8_t* lo0, int8_t* lo1, int8_t* hi0, int8_t* hi1) {
+    for (int i = 0; i < TILE_N; i++) {
+      const __m512i r0 = *reinterpret_cast<const __m512i*>(offset_pointer(b, ldb * i));
+      const __m512i r1 = *reinterpret_cast<const __m512i*>(offset_pointer(b, ldb * (i + TILE_N)));
+      *reinterpret_cast<__m512i*>(lo0 + i * TILE_K) = _mm512_slli_epi32(_mm512_and_si512(lo_mask(), r0), 4);
+      *reinterpret_cast<__m512i*>(lo1 + i * TILE_K) = _mm512_slli_epi32(_mm512_and_si512(lo_mask(), r1), 4);
+      *reinterpret_cast<__m512i*>(hi0 + i * TILE_K) = _mm512_and_si512(hi_mask(), r0);
+      *reinterpret_cast<__m512i*>(hi1 + i * TILE_K) = _mm512_and_si512(hi_mask(), r1);
+    }
+  }
+
+  /// Load the two 16-row int8 B half tiles of one n group into tmm2/tmm3.
+  static void load_b_tiles(const int8_t* lo, const int8_t* hi) {
+#ifdef HAVE_AMX
+    _tile_loadd(2, lo, TILE_K);
+    _tile_loadd(3, hi, TILE_K);
+#else
+    (void)lo;
+    (void)hi;
+#endif
+  }
+
   static void amx_kernel(int m, int n, int k, int m_begin, int n_begin, int k_block_begin, float* c, BufferA* ba,
                          BufferB* bb) {
     using K = GemmKernel224Int4;
+    // Two decoded-B slots: the AMX unit consumes slot ci&1 while the AVX-512
+    // nibble expansion of the next 2KB chunk runs into the other slot.  This
+    // removes the old decode -> tile load -> dpbssd serial chain (load_b_lo/
+    // load_b_hi read the same 2KB twice and could not overlap the dpbssd).
+    // Same bytes, same scales, same k order as before -> bit-identical.
+    alignas(64) int8_t bbuf[2][4][TILE_N * TILE_K];
+    constexpr int kChunk = 2 * TILE_K;                        // 128 K values per B chunk
+    const size_t b_stride = (size_t)TILE_N * 2 * kChunk / 2;  // bytes per B chunk (2KB)
+    const size_t a_stride = (size_t)K_STEP * M_STEP;          // bytes per K_STEP of a 32-row A tile
+    int n_chunks = 0;
+    for (int kb = 0; kb < K::K_BLOCK && k_block_begin + kb < k; kb += kChunk) n_chunks++;
+    if (n_chunks == 0) return;
+    const int8_t* b0 = (const int8_t*)bb->get_submat(n, k, n_begin, k_block_begin);
+    decode_b(b0, kChunk / 2, bbuf[0][0], bbuf[0][1], bbuf[0][2], bbuf[0][3]);
     if (k_block_begin == 0) {
       K::clean_c();
     } else {
-      // printf("load from c int4\n");
       K::load_c((int32_t*)c, K::N_STEP * sizeof(int32_t));
     }
-    for (int k_begin = 0; k_begin < K::K_BLOCK && k_block_begin + k_begin < k; k_begin += K::BufferB::B_K_STEP) {
-      K::load_a(ba->get_submat(m, k, m_begin, k_block_begin + k_begin), K::K_STEP * sizeof(int8_t));
-      K::load_b_lo(bb->get_submat(n, k, n_begin, k_block_begin + k_begin), K::BufferB::B_K_STEP / 2);
+    for (int ci = 0; ci < n_chunks; ci++) {
+      const int slot = ci & 1;
+      const int next = slot ^ 1;
+      const int k_begin = ci * kChunk;
+      // A K-tail (K not a multiple of kChunk) stores the last high-nibble half
+      // tile as zero padding and leaves it out of the reduction.
+      const bool has_hi = k_block_begin + k_begin + K::K_STEP < k;
+      int8_t* a_lo = ba->get_submat(m, k, m_begin, k_block_begin + k_begin);
+      K::load_b_tiles(bbuf[slot][0], bbuf[slot][1]);
+      K::load_a(a_lo, K::K_STEP * sizeof(int8_t));
       K::run_tile();
-      // DEBUG
-      // if(m_begin == 0 && n_begin == 0 && k_begin==0){
-      //   int8_t *ba_ptr = ba->get_submat(m, k, m_begin, k_block_begin + k_begin);
-      //   int8_t *bb_ptr = (int8_t *)bb->get_submat(n, k, n_begin, k_block_begin + k_begin);
-      //   printf("k_begin:%d,k_block_begin:%d\n",k_begin,k_block_begin);
-      //   for(int j=0;j<4096;j++){
-      //     printf("a[%d]: %d ", j, ba_ptr[j]);
-      //   }
-      //   printf("\n");
-      //   for(int j=0;j<4096;j++){
-      //     printf("b[%d]: %d ", j, bb_ptr[j]);
-      //   }
-      //   printf("\n");
-      // }
-
-      K::load_a(ba->get_submat(m, k, m_begin, k_block_begin + k_begin + K::K_STEP), K::K_STEP * sizeof(int8_t));
-      K::load_b_hi(bb->get_submat(n, k, n_begin, k_block_begin + k_begin), K::BufferB::B_K_STEP / 2);
-      K::run_tile();
+      if (ci + 1 < n_chunks) {
+        // Decode the next chunk while the dpbssd above is in flight.
+        decode_b(offset_pointer(b0, (ci + 1) * b_stride), kChunk / 2, bbuf[next][0], bbuf[next][1], bbuf[next][2],
+                 bbuf[next][3]);
+      }
+      if (has_hi) {
+        K::load_b_tiles(bbuf[slot][2], bbuf[slot][3]);
+        K::load_a(a_lo + a_stride, K::K_STEP * sizeof(int8_t));
+        K::run_tile();
+      }
     }
-
-    // debug_tiles_224();
     K::store_c((int32_t*)c, K::N_STEP * sizeof(int32_t));
-    // DEBUG c 的值,第一行的前 30 列
-    // printf("\nint4, m_begin:%d,n_begin:%d,k_block_begin:%d\n",m_begin,n_begin,k_block_begin);
-    // for(int j=0;j<30;j++){
-    //   printf("c[%d]: %d ", j, ((int32_t *)c)[j]);
-    // }
-    // printf("\n");
   }
 
   static void apply_scale(int m, int n, int m_begin, int n_begin, float* c, BufferA* ba, BufferB* bb) {
@@ -1844,6 +1894,33 @@ struct GemmKernel224Int4 {
       //   printf("\n");
       // }
       _mm512_store_ps((__m512*)(c + i * K::N_STEP + K::TILE_N), result);
+    }
+  }
+
+  /// Down-projection epilogue used instead of apply_scale() + BufferC::to_mat().
+  /// It produces exactly the same fp32 values with the same expression
+  /// ((as*bs)*c) and feeds them through the same avx512_32xfp32_to_32xbf16()
+  /// conversion, but writes the resulting bf16 straight into the expert's down
+  /// output tile (BufferC::to_mat destination layout) so the fp32 C tile never
+  /// has to be written and re-read.  `n` is the destination row pitch and
+  /// `n_begin` is the absolute output column of this tile (integer_mat_mul's
+  /// n_begin), i.e. dst + (m_begin+i)*n + n_begin is the exact to_mat address.
+  static void apply_scale_to_bf16(int m, int n, int m_begin, int n_begin, float* c, BufferA* ba, BufferB* bb,
+                                  ggml_bf16_t* dst) {
+    using K = GemmKernel224Int4;
+    int to = m - m_begin;
+    if (m - m_begin > K::M_STEP) {
+      to = K::M_STEP;
+    }
+    for (int i = 0; i < to; i++) {
+      __m512 as = _mm512_set1_ps(*ba->get_scale(m, m_begin + i));
+      __m512 bs = _mm512_load_ps(bb->get_scale(n, n_begin));
+      __m512i now = _mm512_load_epi32((__m512i*)(c + i * K::N_STEP));
+      __m512 result = _mm512_mul_ps(_mm512_mul_ps(as, bs), _mm512_cvtepi32_ps(now));
+      bs = _mm512_load_ps(bb->get_scale(n, n_begin) + K::TILE_N);
+      now = _mm512_load_si512((__m512i*)(c + i * K::N_STEP + K::TILE_N));
+      __m512 result1 = _mm512_mul_ps(_mm512_mul_ps(as, bs), _mm512_cvtepi32_ps(now));
+      avx512_32xfp32_to_32xbf16(&result, &result1, (__m512i*)(dst + (m_begin + i) * n + n_begin));
     }
   }
 };
@@ -2480,6 +2557,24 @@ inline void vec_mul(int m, int n, int k, std::shared_ptr<GemmKernel224BF::Buffer
   mat_mul(m, n, k, ba, bb, bc, ith, nth);
 }
 
+/// Kernels whose (down-projection) epilogue can produce bf16 directly, skipping
+/// the fp32 C -> bf16 pass.  Opt-in via `K::FUSED_DOWN_BF16`.
+template <typename K, typename = void>
+struct fused_down_bf16 : std::false_type {};
+template <typename K>
+struct fused_down_bf16<K, std::void_t<decltype(K::FUSED_DOWN_BF16)>> : std::bool_constant<K::FUSED_DOWN_BF16> {};
+template <typename K>
+inline constexpr bool fused_down_bf16_v = fused_down_bf16<K>::value;
+
+/// Kernels that quantise A once per token in the MoE driver.  Opt-in via
+/// `K::TOKEN_LEVEL_A`.
+template <typename K, typename = void>
+struct token_level_a : std::false_type {};
+template <typename K>
+struct token_level_a<K, std::void_t<decltype(K::TOKEN_LEVEL_A)>> : std::bool_constant<K::TOKEN_LEVEL_A> {};
+template <typename K>
+inline constexpr bool token_level_a_v = token_level_a<K>::value;
+
 template <typename K, bool amx_or_avx = true>
 void integer_mat_mul(int m, int n, int k, typename K::BufferA* ba, typename K::BufferB* bb, typename K::BufferC* bc,
                      int ith, int nth) {
@@ -2502,6 +2597,37 @@ void integer_mat_mul(int m, int n, int k, typename K::BufferA* ba, typename K::B
           K::apply_scale(m, n, m_begin, n_begin, c, ba, bb);
         }
       }
+    }
+  }
+}
+
+/// AMXINT4-style down projection with the fused bf16 epilogue (kernel opt-in via
+/// K::FUSED_DOWN_BF16).  The int32 accumulator tile of every (m, n) tile lives in
+/// a 4KB stack buffer instead of the shared BufferC pool: the tile is written
+/// and re-read by the epilogue from L1 and never spilled, so the fused path
+/// really removes the fp32 C round trip (a pool-based variant measured neutral,
+/// because the extra C traffic ate the saved to_mat pass).  The k accumulation
+/// order, the integer GEMM and the epilogue arithmetic/conversion are unchanged,
+/// so the bf16 result is identical to integer_mat_mul() + BufferC::to_mat().
+template <typename K, bool amx_or_avx = true>
+void integer_mat_mul_down_fused(int m, int n, int k, typename K::BufferA* ba, typename K::BufferB* bb,
+                                typename K::BufferC* bc, int ith, int nth, ggml_bf16_t* dst) {
+  static_assert(fused_down_bf16_v<K>, "kernel does not provide a fused bf16 down epilogue");
+  assert(n % K::N_STEP == 0);
+  assert(k % K::K_STEP == 0);
+  auto [n_start, n_end] = K::split_range_n(n, ith, nth);
+  (void)bc;
+  for (int m_begin = 0; m_begin < m; m_begin += K::M_STEP) {
+    for (int n_begin = n_start; n_begin < n_end; n_begin += K::N_STEP) {
+      alignas(64) float c[K::M_STEP * K::N_STEP];
+      for (int k_block_begin = 0; k_block_begin < k; k_block_begin += K::K_BLOCK) {
+        if constexpr (amx_or_avx && AMX_AVAILABLE) {
+          K::amx_kernel(m, n, k, m_begin, n_begin, k_block_begin, c, ba, bb);
+        } else {
+          K::avx_kernel(m, n, k, m_begin, n_begin, k_block_begin, c, ba, bb);
+        }
+      }
+      K::apply_scale_to_bf16(m, n, m_begin, n_begin, c, ba, bb, dst);
     }
   }
 }

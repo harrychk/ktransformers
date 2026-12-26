@@ -17,7 +17,9 @@
 #endif
 #include <csignal>
 #include <cstddef>
+#include <cstdlib>
 #include <cstring>
+#include <new>
 
 #include "bf16_sumsq.h"
 #include "cpu_backend/cpuinfer.h"
@@ -49,9 +51,12 @@ static const bool _is_plain_ = false;
 #include "operators/amx/awq-moe.hpp"
 #include "operators/amx/bf16-moe.hpp"            // Native BF16 MoE using CRTP pattern, with fallback for AVX512F
 #include "operators/amx/fp4-moe.hpp"             // MXFP4 MoE: FP4 E2M1 weights × BF16 activations
+#include "operators/amx/fp4-amx-moe.hpp"          // MXFP4 on AMX-BF16 tiles: FP4 decoded in registers
+#include "operators/amx/iq-amx-moe.hpp"           // GGUF IQ2_XXS/IQ2_XS/IQ2_S/IQ3_XXS/IQ3_S/MXFP4 routed experts (P2)
 #include "operators/amx/fp8-moe.hpp"             // FP8 MoE requires AVX512 BF16 support, with fallback for AVX512F+BW
 #include "operators/amx/fp8-perchannel-moe.hpp"  // FP8 Per-Channel MoE for GLM-4.7-FP8
 #include "operators/amx/k2-moe.hpp"
+#include "operators/amx/la/amx_iq_amx_kernel.hpp"  // IQ2_XXS/... on AMX-BF16 tiles: GGUF blocks decoded in registers
 #include "operators/amx/la/amx_kernels.hpp"
 #include "operators/amx/moe.hpp"
 #include "operators/amx/mxfp8-moe.hpp"  // MXFP8 MoE: FP8 E4M3fn weights × BF16 activations (MiniMax M3)
@@ -87,6 +92,7 @@ static const bool _is_plain_ = false;
 #endif
 
 #include <pybind11/stl.h>  // std::vector/std::pair/std::string conversions
+#include <pybind11/numpy.h>  // py::array/py::dtype for the AMXIQ_DEBUG buffer bindings
 
 #include <cstdint>
 #include <memory>
@@ -1043,6 +1049,10 @@ PYBIND11_MODULE(kt_kernel_ext, m) {
       // V4-Flash 2604B SwiGLU clamp limit (0.0 = disabled). See common.hpp.
       .def_readwrite("swiglu_limit", &GeneralMOEConfig::swiglu_limit)
       .def_readwrite("swiglu_alpha", &GeneralMOEConfig::swiglu_alpha)
+      // Full checkpoint intermediate size for the AMX-IQ GGUF down-projection
+      // source row pitch when the CPU experts are sharded across TP ranks
+      // (0 = unsharded, i.e. same as intermediate_size). See common.hpp.
+      .def_readwrite("source_intermediate_size", &GeneralMOEConfig::source_intermediate_size)
 
       ;
 
@@ -1094,6 +1104,10 @@ PYBIND11_MODULE(kt_kernel_ext, m) {
   bind_moe_module<AMX_FP8_MOE_TP<amx::GemmKernel224FP8>>(moe_module, "AMXFP8_MOE");
   bind_moe_module<AMX_FP8_PERCHANNEL_MOE_TP<amx::GemmKernel224FP8PerChannel>>(moe_module, "AMXFP8PerChannel_MOE");
   bind_moe_module<AMX_FP4_MOE_TP<amx::GemmKernel224MXFP4SmallKGroup>>(moe_module, "AMXFP4_KGroup_MOE");
+  // MXFP4 weights consumed directly on AMX BF16 tiles (decode-in-registers).
+  // M_STEP 96 (6 C tiles) is the default; the M_STEP 64 variant is kept for tuning.
+  bind_moe_module<AMX_FP4_AMX_MOE_TP<amx::GemmKernel224MXFP4AMX>>(moe_module, "AMXFP4_MOE");
+  bind_moe_module<AMX_FP4_AMX_MOE_TP<amx::GemmKernel224MXFP4AMX4>>(moe_module, "AMXFP4_64_MOE");
   bind_moe_module<AMX_MXFP8_MOE_TP<amx::GemmKernel224MXFP8SmallKGroup>>(moe_module, "AMXMXFP8_KGroup_MOE");
 #endif
 #if defined(__AVX512BF16__)
@@ -1224,6 +1238,778 @@ PYBIND11_MODULE(kt_kernel_ext, m) {
         "Set tiling parameters for both INT8 and INT4 kernels");
 #endif
   }
+
+#if defined(__x86_64__) && defined(USE_AMX_AVX_KERNEL) && defined(HAVE_AMX)
+  // =========================================================================
+  // AMXIQ_MOE_<gate/up format>_<down format>: GGUF routed experts decoded on
+  // AMX-BF16 tiles (operators/amx/iq-amx-moe.hpp).
+  //
+  // A layer's gate/up and down projections may use different GGUF formats, so
+  // every (gate==up, down) pair of the P2 checkpoint gets its own binding; the
+  // Python loader picks one from MOEConfig.gate_type/down_type and the C++
+  // side validates the type ids in AMX_IQ_MOE_TP::derived_init().  The GGML
+  // ids are IQ2_XXS=16, IQ2_XS=17, IQ3_XXS=18, IQ3_S=21, IQ2_S=22, MXFP4=39.
+  //
+  // Weight pointers: MOEConfig.gate_projs/up_projs/down_projs =
+  // [[base_ptr(expert 0), base_ptr(expert 1), ...]] (one NUMA plane; every
+  // expert pointer addresses the *full* tensor of that expert, zero-copy into
+  // the GGUF mmap).  tp_size must be 1 and all experts must be on CPU.
+  // =========================================================================
+  bind_moe_module<AMX_IQ_MOE_TP<amx::GemmKernel224IQ2XSAMX, amx::GemmKernel224IQMXFP4AMX>>(
+      moe_module, "AMXIQ_MOE_IQ2XS_MXFP4");
+  bind_moe_module<AMX_IQ_MOE_TP<amx::GemmKernel224IQ2XXSAMX, amx::GemmKernel224IQ2XXSAMX>>(
+      moe_module, "AMXIQ_MOE_IQ2XXS_IQ2XXS");
+  bind_moe_module<AMX_IQ_MOE_TP<amx::GemmKernel224IQ2XXSAMX, amx::GemmKernel224IQ3XXSAMX>>(
+      moe_module, "AMXIQ_MOE_IQ2XXS_IQ3XXS");
+  bind_moe_module<AMX_IQ_MOE_TP<amx::GemmKernel224IQ2SAMX, amx::GemmKernel224IQMXFP4AMX>>(
+      moe_module, "AMXIQ_MOE_IQ2S_MXFP4");
+  bind_moe_module<AMX_IQ_MOE_TP<amx::GemmKernel224IQ2SAMX, amx::GemmKernel224IQ3SAMX>>(
+      moe_module, "AMXIQ_MOE_IQ2S_IQ3S");
+  bind_moe_module<AMX_IQ_MOE_TP<amx::GemmKernel224IQ3XXSAMX, amx::GemmKernel224IQ3SAMX>>(
+      moe_module, "AMXIQ_MOE_IQ3XXS_IQ3S");
+  bind_moe_module<AMX_IQ_MOE_TP<amx::GemmKernel224IQ3XXSAMX, amx::GemmKernel224IQ3XXSAMX>>(
+      moe_module, "AMXIQ_MOE_IQ3XXS_IQ3XXS");
+#endif
+
+#if defined(__x86_64__) && defined(USE_AMX_AVX_KERNEL) && defined(HAVE_AMX)
+  // =========================================================================
+  // AMXIQ_DEBUG: standalone entry points for the IQ2_XXS AMX-BF16 kernel
+  // (operators/amx/la/amx_iq_amx_kernel.hpp).
+  //
+  // Debug/validation only -- the production MoE wiring lands in P2
+  // (iq-amx-moe.hpp + the moe.AMXIQ_* binding).  Both packed buffers are
+  // allocated here with 64-byte alignment because BufferB's tile loads require
+  // it; numpy's default allocator does not guarantee that.  All input arrays are
+  // validated to be C-contiguous so the row pitch the kernel assumes (k) is real.
+  //
+  //   pack_iq2_xxs(raw_u8 [n, k/256*66], n, k) -> (b u8, d f16)
+  //   decode_iq2_xxs(raw_u8 [n, k/256*66], n, k) -> u16 [n, k] (bf16 bits)
+  //   decode_packed_iq2_xxs(b u8, d f16, n, k) -> u16 [n, k] (bf16 bits)
+  //   gemm_iq2_xxs(a_bf16 u16 [m, k], b u8, d f16, n, k, ith=0, nth=1) -> f32 [m, n]
+  //
+  // numpy has no bfloat16 dtype, so every BF16 array crosses this boundary as
+  // its raw uint16 bit pattern (`torch.Tensor.view(torch.bfloat16)` on the way
+  // back).  `d` is a real float16 array (GGUF IQ2_XXS block scale).
+  // =========================================================================
+  {
+    using IqKernel = amx::GemmKernel224IQ2XXSAMX;
+    using IqBufferB = IqKernel::BufferB;
+    auto iq = m.def_submodule("AMXIQ_DEBUG");
+
+    // ---- P3-opt: low-M (m <= 8 / qlen <= 8) decode path switch -------------
+    // Debug/A-B only: the production default comes from KT_AMXIQ_LOWM (1 = on).
+    // set_lowm flips it for the *running* process, so the stock path and the
+    // low-M path can be timed on the same packed weights (and thus under the
+    // same host clock state) and their outputs compared bit for bit.
+    iq.def(
+        "set_lowm",
+        [](int mode) {
+          amx::iq_amx_lowm_mode_ref() = (mode != 0) ? 1 : 0;
+          return amx::iq_amx_lowm_mode();
+        },
+        py::arg("mode") = 1);
+    iq.def("lowm_mode", []() { return amx::iq_amx_lowm_mode(); });
+    iq.def("lowm_nth", []() { return amx::iq_amx_lowm_nth(); });
+
+    // ---- P5a: IQ int8 GEMV (m <= 4) switch --------------------------------
+    // Debug/A-B only: the production default comes from KT_AMXIQ_GEMV (1 = on)
+    // and KT_AMXIQ_GEMV_MAXM (default 4).  set_gemv flips the running process so
+    // the AMX-BF16 path and the int8 GEMV can be timed on the same packed
+    // weights under the same host clock state and their outputs compared.
+    iq.def(
+        "set_gemv",
+        [](int mode) {
+          amx::iq_gemv_mode_ref() = (mode != 0) ? 1 : 0;
+          return amx::iq_gemv_mode();
+        },
+        py::arg("mode") = 1);
+    iq.def("gemv_mode", []() { return amx::iq_gemv_mode(); });
+    iq.def("gemv_max_rows", []() { return amx::iq_gemv_max_rows(); });
+    // ---- P5b: activation-scale granularity switch ------------------------
+    // KT_AMXIQ_GEMV_ACT32 (default 0): 0 = one Q8_K fp32 scale per 256 values
+    // (llama.cpp/fastllm semantics), 1 = one fp32 scale per 32 values.  Debug/
+    // ablation only; the scratch already reserves k/32 scales per row, so
+    // flipping it in a running process is safe.
+    iq.def(
+        "set_gemv_act32",
+        [](int mode) {
+          amx::iq_gemv_act32_ref() = (mode != 0) ? 1 : 0;
+          return amx::iq_gemv_act32();
+        },
+        py::arg("mode") = 0);
+    iq.def("gemv_act32", []() { return amx::iq_gemv_act32(); });
+
+    // 64-byte aligned, numpy-owned buffer (the capsule frees it once the last
+    // view referencing it dies).
+    auto alloc64 = [](size_t nbytes) -> void* {
+      void* p = std::aligned_alloc(64, (nbytes + 63) & ~static_cast<size_t>(63));
+      if (p == nullptr) throw std::bad_alloc();
+      return p;
+    };
+    // C-contiguous check with an exact itemsize (no implicit dtype coercion: a
+    // float16 array must not be silently reinterpreted as uint16 or vice versa).
+    auto as_c_array = [](const py::object& obj, const char* what, py::ssize_t itemsize) {
+      py::array arr = py::array::ensure(obj);
+      if (!arr) throw std::runtime_error(std::string(what) + ": expected a numpy array");
+      if (!(arr.flags() & py::array::c_style)) {
+        throw std::runtime_error(std::string(what) + ": array must be C-contiguous");
+      }
+      if (arr.itemsize() != itemsize) {
+        throw std::runtime_error(std::string(what) + ": expected itemsize " + std::to_string(itemsize) + ", got " +
+                                 std::to_string(arr.itemsize()));
+      }
+      return arr;
+    };
+
+    iq.attr("IQ2_XXS_BLOCK_VALUES") = 256;
+    iq.attr("IQ2_XXS_BLOCK_BYTES") = 66;
+    iq.attr("IQ2_XXS_PACKED_LAYOUT") = "b[n/16][k/32][16][8] u8 + d[n/16][k/256][16] f16";
+    iq.attr("IQ2_XXS_WEIGHT_LAYOUT") = "iq2xxs-amx-vnni-v1";
+    iq.attr("IQ2_XXS_KERNEL") = IqKernel::name();
+    iq.attr("M_STEP") = IqKernel::M_STEP;
+    iq.attr("K_STEP") = IqKernel::K_STEP;
+    iq.attr("N_STEP") = IqKernel::N_STEP;
+
+    iq.def("packed_b_bytes", [](int n, int k) -> py::ssize_t { return static_cast<py::ssize_t>(IqBufferB::b_bytes(n, k)); },
+           py::arg("n"), py::arg("k"));
+    iq.def("packed_d_bytes", [](int n, int k) -> py::ssize_t { return static_cast<py::ssize_t>(IqBufferB::d_bytes(n, k)); },
+           py::arg("n"), py::arg("k"));
+
+    // ---- raw GGUF blocks -> packed BufferB + fp16 block scales -------------
+    iq.def(
+        "pack_iq2_xxs",
+        [alloc64, as_c_array](const py::object& raw_obj, int n, int k, int ith, int nth) {
+          if (n <= 0 || k <= 0 || n % 16 != 0 || k % 256 != 0) {
+            throw std::runtime_error("pack_iq2_xxs: n must be a multiple of 16 and k a multiple of 256");
+          }
+          const size_t row_bytes = static_cast<size_t>(k / IqKernel::Decoder::kBlockValues) *
+                                   IqKernel::Decoder::kBlockBytes;
+          py::array raw = as_c_array(raw_obj, "raw", 1);
+          if (static_cast<size_t>(raw.size()) < static_cast<size_t>(n) * row_bytes) {
+            throw std::runtime_error("pack_iq2_xxs: raw has " + std::to_string(raw.size()) + " bytes, need " +
+                                     std::to_string(static_cast<size_t>(n) * row_bytes));
+          }
+          const size_t b_bytes = IqBufferB::b_bytes(n, k);
+          const size_t d_bytes = IqBufferB::d_bytes(n, k);
+          void* bp = alloc64(b_bytes);
+          void* dp = alloc64(d_bytes);
+          py::capsule b_owner(bp, [](void* p) { std::free(p); });
+          py::capsule d_owner(dp, [](void* p) { std::free(p); });
+          IqBufferB bb(n, k, nullptr);
+          bb.set_data(bp, dp);
+          {
+            py::gil_scoped_release release;
+            bb.from_raw_mat_strided(static_cast<const uint8_t*>(raw.data()), row_bytes, 0, 0, ith, nth);
+          }
+          py::array b_arr = py::array_t<uint8_t>(std::vector<py::ssize_t>{static_cast<py::ssize_t>(b_bytes)},
+                                                 std::vector<py::ssize_t>{1}, static_cast<const uint8_t*>(bp), b_owner);
+          py::array d_arr = py::array(py::dtype("float16"),
+                                      std::vector<py::ssize_t>{static_cast<py::ssize_t>(d_bytes / 2)},
+                                      std::vector<py::ssize_t>{2}, dp, d_owner);
+          return py::make_tuple(b_arr, d_arr);
+        },
+        py::arg("raw"), py::arg("n"), py::arg("k"), py::arg("ith") = 0, py::arg("nth") = 1,
+        "Pack row-major GGUF IQ2_XXS blocks into the AMX VNNI-chunk layout (b, d).");
+
+    // ---- reference decode straight from the raw GGUF rows ------------------
+    iq.def(
+        "decode_iq2_xxs",
+        [alloc64, as_c_array](const py::object& raw_obj, int n, int k, int dec) {
+          if (n <= 0 || k <= 0 || n % 16 != 0 || k % 256 != 0) {
+            throw std::runtime_error("decode_iq2_xxs: n must be a multiple of 16 and k a multiple of 256");
+          }
+          const size_t row_bytes = static_cast<size_t>(k / IqKernel::Decoder::kBlockValues) *
+                                   IqKernel::Decoder::kBlockBytes;
+          py::array raw = as_c_array(raw_obj, "raw", 1);
+          if (static_cast<size_t>(raw.size()) < static_cast<size_t>(n) * row_bytes) {
+            throw std::runtime_error("decode_iq2_xxs: raw buffer too small");
+          }
+          void* op = alloc64(sizeof(uint16_t) * static_cast<size_t>(n) * k);
+          py::capsule owner(op, [](void* p) { std::free(p); });
+          py::array out = py::array_t<uint16_t>(
+              std::vector<py::ssize_t>{n, k}, std::vector<py::ssize_t>{static_cast<py::ssize_t>(k) * 2, 2},
+              static_cast<const uint16_t*>(op), owner);
+          {
+            py::gil_scoped_release release;
+            // dec = 0 selects the scalar reference decoder, 1 (default) the
+            // vectorised one; both are bit-identical (see the P1b1 report).
+            if (dec == 0) {
+              amx::iq_amx_decode_raw_to_mat<IqKernel, 0>(static_cast<const uint8_t*>(raw.data()), row_bytes, n, k,
+                                                         reinterpret_cast<ggml_bf16_t*>(op), k);
+            } else {
+              amx::iq_amx_decode_raw_to_mat<IqKernel, 1>(static_cast<const uint8_t*>(raw.data()), row_bytes, n, k,
+                                                         reinterpret_cast<ggml_bf16_t*>(op), k);
+            }
+          }
+          return out;
+        },
+        py::arg("raw"), py::arg("n"), py::arg("k"), py::arg("dec") = 1,
+        "Decode raw GGUF IQ2_XXS rows to a row-major bf16 matrix (uint16 bit pattern).");
+
+    // ---- decode from the packed layout (exercises BufferB + the staging map) -
+    iq.def(
+        "decode_packed_iq2_xxs",
+        [alloc64, as_c_array](const py::object& b_obj, const py::object& d_obj, int n, int k, int dec) {
+          if (n <= 0 || k <= 0 || n % 16 != 0 || k % 256 != 0) {
+            throw std::runtime_error("decode_packed_iq2_xxs: n must be a multiple of 16 and k a multiple of 256");
+          }
+          py::array b_arr = as_c_array(b_obj, "packed_b", 1);
+          py::array d_arr = as_c_array(d_obj, "d", 2);
+          if (static_cast<size_t>(b_arr.size()) < IqBufferB::b_bytes(n, k)) {
+            throw std::runtime_error("decode_packed_iq2_xxs: packed_b too small");
+          }
+          if (static_cast<size_t>(d_arr.size()) * 2 < IqBufferB::d_bytes(n, k)) {
+            throw std::runtime_error("decode_packed_iq2_xxs: d too small");
+          }
+          void* op = alloc64(sizeof(uint16_t) * static_cast<size_t>(n) * k);
+          py::capsule owner(op, [](void* p) { std::free(p); });
+          py::array out = py::array_t<uint16_t>(
+              std::vector<py::ssize_t>{n, k}, std::vector<py::ssize_t>{static_cast<py::ssize_t>(k) * 2, 2},
+              static_cast<const uint16_t*>(op), owner);
+          IqBufferB bb(n, k, nullptr);
+          bb.set_data(const_cast<void*>(b_arr.data()), const_cast<void*>(d_arr.data()));
+          {
+            py::gil_scoped_release release;
+            if (dec == 0) {
+              amx::iq_amx_decode_packed_to_mat<IqKernel, 0>(&bb, n, k, reinterpret_cast<ggml_bf16_t*>(op), k);
+            } else {
+              amx::iq_amx_decode_packed_to_mat<IqKernel, 1>(&bb, n, k, reinterpret_cast<ggml_bf16_t*>(op), k);
+            }
+          }
+          return out;
+        },
+        py::arg("packed_b"), py::arg("d"), py::arg("n"), py::arg("k"), py::arg("dec") = 1,
+        "Decode a packed IQ2_XXS BufferB to a row-major bf16 matrix (uint16 bit pattern).");
+
+    // ---- IQ2_XXS GEMM: flat A, fp32 C --------------------------------------
+    iq.def(
+        "gemm_iq2_xxs",
+        [alloc64, as_c_array](const py::object& a_obj, const py::object& b_obj, const py::object& d_obj, int n, int k,
+                              int ith, int nth) {
+          // Tile config is per-thread state: set it once per calling thread.
+          static thread_local bool cfg_ready = false;
+          if (!cfg_ready) {
+            if (!amx::enable_amx()) throw std::runtime_error("gemm_iq2_xxs: AMX-BF16 (XTILEDATA) is unavailable");
+            IqKernel::config();
+            cfg_ready = true;
+          }
+          py::array a_arr = as_c_array(a_obj, "a", 2);
+          py::array b_arr = as_c_array(b_obj, "packed_b", 1);
+          py::array d_arr = as_c_array(d_obj, "d", 2);
+          if (a_arr.ndim() != 2 || a_arr.shape(1) != k) {
+            throw std::runtime_error("gemm_iq2_xxs: a must be 2-D [m, k] with k columns");
+          }
+          if (n % 16 != 0 || k % 256 != 0) {
+            throw std::runtime_error("gemm_iq2_xxs: n must be a multiple of 16 and k a multiple of 256");
+          }
+          if (static_cast<size_t>(b_arr.size()) < IqBufferB::b_bytes(n, k)) {
+            throw std::runtime_error("gemm_iq2_xxs: packed_b too small");
+          }
+          if (static_cast<size_t>(d_arr.size()) * 2 < IqBufferB::d_bytes(n, k)) {
+            throw std::runtime_error("gemm_iq2_xxs: d too small");
+          }
+          const int m = static_cast<int>(a_arr.shape(0));
+          // The AMX A operand is loaded with whole 16-row tiles, so the kernel
+          // reads ceil(m/16)*16 rows even when m is smaller; a numpy array is not
+          // padded, and reading ~15 rows * k past its end faults intermittently
+          // (seen with m=1 in a multithreaded run).  Pad the heap copy instead.
+          const int m_padded = (m + IqKernel::TILE_M - 1) / IqKernel::TILE_M * IqKernel::TILE_M;
+          std::vector<ggml_bf16_t> a_pad;
+          const ggml_bf16_t* a_ptr = static_cast<const ggml_bf16_t*>(a_arr.data());
+          if (m_padded != m) {
+            a_pad.assign(static_cast<size_t>(m_padded) * k, ggml_bf16_t{0});
+            std::memcpy(a_pad.data(), a_arr.data(), sizeof(ggml_bf16_t) * static_cast<size_t>(m) * k);
+            a_ptr = a_pad.data();
+          }
+          void* cp = alloc64(sizeof(float) * static_cast<size_t>(m) * n);
+          py::capsule owner(cp, [](void* p) { std::free(p); });
+          py::array out = py::array_t<float>(std::vector<py::ssize_t>{m, n},
+                                             std::vector<py::ssize_t>{static_cast<py::ssize_t>(n) * 4, 4},
+                                             static_cast<const float*>(cp), owner);
+          IqBufferB bb(n, k, nullptr);
+          bb.set_data(const_cast<void*>(b_arr.data()), const_cast<void*>(d_arr.data()));
+          auto [n_start, n_end] = IqKernel::split_range_n(n, ith, nth);
+          amx::iq_amx_ring_cfg() = amx::iq_amx_ring_cfg_from_env();
+          {
+            py::gil_scoped_release release;
+            amx::iq_amx_mat_mul_fp32_out<IqKernel>(m, n, k, a_ptr, k, &bb, static_cast<float*>(cp), n, n_start,
+                                                  n_end);
+          }
+          return out;
+        },
+        py::arg("a"), py::arg("packed_b"), py::arg("d"), py::arg("n"), py::arg("k"), py::arg("ith") = 0,
+        py::arg("nth") = 1,
+        "IQ2_XXS x BF16 GEMM on AMX tiles: a [m, k] bf16 bits -> fp32 [m, n].");
+
+    // =======================================================================
+    // IQ3_XXS (layer-6 ffn_down): same kernel template, different decoder
+    // policy.  Separate packed_b/packed_d size helpers because one 32-value
+    // group carries 12 B (8 grid indices + 4 scales/signs) instead of 8 B.
+    // =======================================================================
+    {
+      using IqKernel = amx::GemmKernel224IQ3XXSAMX;
+      using IqKernelRef = amx::GemmKernel224IQ3XXSRefAMX;  // scalar-decode A/B reference
+      using IqBufferB = IqKernel::BufferB;
+
+      iq.attr("IQ3_XXS_BLOCK_VALUES") = IqKernel::Decoder::kBlockValues;
+      iq.attr("IQ3_XXS_BLOCK_BYTES") = IqKernel::Decoder::kBlockBytes;
+      iq.attr("IQ3_XXS_PACKED_LAYOUT") = "b[n/16][k/32][16][12] u8 + d[n/16][k/256][16] f16";
+      iq.attr("IQ3_XXS_WEIGHT_LAYOUT") = "iq3xxs-amx-vnni-v1";
+      iq.attr("IQ3_XXS_KERNEL") = IqKernel::name();
+      iq.attr("IQ3_XXS_RAW_GROUP_BYTES") = IqKernel::Decoder::kRawGroupBytes;
+      iq.attr("IQ3_XXS_PACKED_DECODE_VARIANTS") = 2;  // 0 = scalar reference, 1 = vectorised
+      iq.attr("IQ3_XXS_VECTOR_DECODE") = true;
+      iq.attr("IQ3_XXS_REF_KERNEL") = std::string(IqKernelRef::name()) + "/scalar-decode";
+
+      iq.def("packed_b_bytes_iq3_xxs", [](int n, int k) -> py::ssize_t { return static_cast<py::ssize_t>(IqBufferB::b_bytes(n, k)); },
+                 py::arg("n"), py::arg("k"));
+          iq.def("packed_d_bytes_iq3_xxs", [](int n, int k) -> py::ssize_t { return static_cast<py::ssize_t>(IqBufferB::d_bytes(n, k)); },
+                 py::arg("n"), py::arg("k"));
+      
+          // ---- raw GGUF blocks -> packed BufferB + fp16 block scales -------------
+          iq.def(
+              "pack_iq3_xxs",
+              [alloc64, as_c_array](const py::object& raw_obj, int n, int k, int ith, int nth) {
+                if (n <= 0 || k <= 0 || n % 16 != 0 || k % 256 != 0) {
+                  throw std::runtime_error("pack_iq3_xxs: n must be a multiple of 16 and k a multiple of 256");
+                }
+                const size_t row_bytes = static_cast<size_t>(k / IqKernel::Decoder::kBlockValues) *
+                                         IqKernel::Decoder::kBlockBytes;
+                py::array raw = as_c_array(raw_obj, "raw", 1);
+                if (static_cast<size_t>(raw.size()) < static_cast<size_t>(n) * row_bytes) {
+                  throw std::runtime_error("pack_iq3_xxs: raw has " + std::to_string(raw.size()) + " bytes, need " +
+                                           std::to_string(static_cast<size_t>(n) * row_bytes));
+                }
+                const size_t b_bytes = IqBufferB::b_bytes(n, k);
+                const size_t d_bytes = IqBufferB::d_bytes(n, k);
+                void* bp = alloc64(b_bytes);
+                void* dp = alloc64(d_bytes);
+                py::capsule b_owner(bp, [](void* p) { std::free(p); });
+                py::capsule d_owner(dp, [](void* p) { std::free(p); });
+                IqBufferB bb(n, k, nullptr);
+                bb.set_data(bp, dp);
+                {
+                  py::gil_scoped_release release;
+                  bb.from_raw_mat_strided(static_cast<const uint8_t*>(raw.data()), row_bytes, 0, 0, ith, nth);
+                }
+                py::array b_arr = py::array_t<uint8_t>(std::vector<py::ssize_t>{static_cast<py::ssize_t>(b_bytes)},
+                                                       std::vector<py::ssize_t>{1}, static_cast<const uint8_t*>(bp), b_owner);
+                py::array d_arr = py::array(py::dtype("float16"),
+                                            std::vector<py::ssize_t>{static_cast<py::ssize_t>(d_bytes / 2)},
+                                            std::vector<py::ssize_t>{2}, dp, d_owner);
+                return py::make_tuple(b_arr, d_arr);
+              },
+              py::arg("raw"), py::arg("n"), py::arg("k"), py::arg("ith") = 0, py::arg("nth") = 1,
+              "Pack row-major GGUF IQ3_XXS blocks into the AMX VNNI-chunk layout (b, d).");
+      
+          // ---- reference decode straight from the raw GGUF rows ------------------
+          iq.def(
+              "decode_iq3_xxs",
+              [alloc64, as_c_array](const py::object& raw_obj, int n, int k, int dec) {
+                if (n <= 0 || k <= 0 || n % 16 != 0 || k % 256 != 0) {
+                  throw std::runtime_error("decode_iq3_xxs: n must be a multiple of 16 and k a multiple of 256");
+                }
+                const size_t row_bytes = static_cast<size_t>(k / IqKernel::Decoder::kBlockValues) *
+                                         IqKernel::Decoder::kBlockBytes;
+                py::array raw = as_c_array(raw_obj, "raw", 1);
+                if (static_cast<size_t>(raw.size()) < static_cast<size_t>(n) * row_bytes) {
+                  throw std::runtime_error("decode_iq3_xxs: raw buffer too small");
+                }
+                void* op = alloc64(sizeof(uint16_t) * static_cast<size_t>(n) * k);
+                py::capsule owner(op, [](void* p) { std::free(p); });
+                py::array out = py::array_t<uint16_t>(
+                    std::vector<py::ssize_t>{n, k}, std::vector<py::ssize_t>{static_cast<py::ssize_t>(k) * 2, 2},
+                    static_cast<const uint16_t*>(op), owner);
+                {
+                  py::gil_scoped_release release;
+                  // dec = 0 selects the scalar reference decoder, 1 (default) the
+                  // vectorised one; both are bit-identical (see the P1b1 report).
+                  if (dec == 0) {
+                    amx::iq_amx_decode_raw_to_mat<IqKernel, 0>(static_cast<const uint8_t*>(raw.data()), row_bytes, n, k,
+                                                               reinterpret_cast<ggml_bf16_t*>(op), k);
+                  } else {
+                    amx::iq_amx_decode_raw_to_mat<IqKernel, 1>(static_cast<const uint8_t*>(raw.data()), row_bytes, n, k,
+                                                               reinterpret_cast<ggml_bf16_t*>(op), k);
+                  }
+                }
+                return out;
+              },
+              py::arg("raw"), py::arg("n"), py::arg("k"), py::arg("dec") = 1,
+              "Decode raw GGUF IQ3_XXS rows to a row-major bf16 matrix (uint16 bit pattern).");
+      
+          // ---- decode from the packed layout (exercises BufferB + the staging map) -
+          iq.def(
+              "decode_packed_iq3_xxs",
+              [alloc64, as_c_array](const py::object& b_obj, const py::object& d_obj, int n, int k, int dec) {
+                if (n <= 0 || k <= 0 || n % 16 != 0 || k % 256 != 0) {
+                  throw std::runtime_error("decode_packed_iq3_xxs: n must be a multiple of 16 and k a multiple of 256");
+                }
+                py::array b_arr = as_c_array(b_obj, "packed_b", 1);
+                py::array d_arr = as_c_array(d_obj, "d", 2);
+                if (static_cast<size_t>(b_arr.size()) < IqBufferB::b_bytes(n, k)) {
+                  throw std::runtime_error("decode_packed_iq3_xxs: packed_b too small");
+                }
+                if (static_cast<size_t>(d_arr.size()) * 2 < IqBufferB::d_bytes(n, k)) {
+                  throw std::runtime_error("decode_packed_iq3_xxs: d too small");
+                }
+                void* op = alloc64(sizeof(uint16_t) * static_cast<size_t>(n) * k);
+                py::capsule owner(op, [](void* p) { std::free(p); });
+                py::array out = py::array_t<uint16_t>(
+                    std::vector<py::ssize_t>{n, k}, std::vector<py::ssize_t>{static_cast<py::ssize_t>(k) * 2, 2},
+                    static_cast<const uint16_t*>(op), owner);
+                IqBufferB bb(n, k, nullptr);
+                bb.set_data(const_cast<void*>(b_arr.data()), const_cast<void*>(d_arr.data()));
+                {
+                  py::gil_scoped_release release;
+                  if (dec == 0) {
+                    amx::iq_amx_decode_packed_to_mat<IqKernel, 0>(&bb, n, k, reinterpret_cast<ggml_bf16_t*>(op), k);
+                  } else {
+                    amx::iq_amx_decode_packed_to_mat<IqKernel, 1>(&bb, n, k, reinterpret_cast<ggml_bf16_t*>(op), k);
+                  }
+                }
+                return out;
+              },
+              py::arg("packed_b"), py::arg("d"), py::arg("n"), py::arg("k"), py::arg("dec") = 1,
+              "Decode a packed IQ3_XXS BufferB to a row-major bf16 matrix (uint16 bit pattern).");
+      
+          // ---- IQ3_XXS GEMM: flat A, fp32 C --------------------------------------
+          iq.def(
+              "gemm_iq3_xxs",
+              [alloc64, as_c_array](const py::object& a_obj, const py::object& b_obj, const py::object& d_obj, int n, int k,
+                                    int ith, int nth, int dec) {
+                // Tile config is per-thread state: set it once per calling thread.
+                static thread_local bool cfg_ready = false;
+                if (!cfg_ready) {
+                  if (!amx::enable_amx()) throw std::runtime_error("gemm_iq3_xxs: AMX-BF16 (XTILEDATA) is unavailable");
+                  IqKernel::config();
+                  cfg_ready = true;
+                }
+                py::array a_arr = as_c_array(a_obj, "a", 2);
+                py::array b_arr = as_c_array(b_obj, "packed_b", 1);
+                py::array d_arr = as_c_array(d_obj, "d", 2);
+                if (a_arr.ndim() != 2 || a_arr.shape(1) != k) {
+                  throw std::runtime_error("gemm_iq3_xxs: a must be 2-D [m, k] with k columns");
+                }
+                if (n % 16 != 0 || k % 256 != 0) {
+                  throw std::runtime_error("gemm_iq3_xxs: n must be a multiple of 16 and k a multiple of 256");
+                }
+                if (static_cast<size_t>(b_arr.size()) < IqBufferB::b_bytes(n, k)) {
+                  throw std::runtime_error("gemm_iq3_xxs: packed_b too small");
+                }
+                if (static_cast<size_t>(d_arr.size()) * 2 < IqBufferB::d_bytes(n, k)) {
+                  throw std::runtime_error("gemm_iq3_xxs: d too small");
+                }
+                const int m = static_cast<int>(a_arr.shape(0));
+                // The AMX A operand is loaded with whole 16-row tiles, so the kernel
+                // reads ceil(m/16)*16 rows even when m is smaller; a numpy array is not
+                // padded, and reading ~15 rows * k past its end faults intermittently
+                // (seen with m=1 in a multithreaded run).  Pad the heap copy instead.
+                const int m_padded = (m + IqKernel::TILE_M - 1) / IqKernel::TILE_M * IqKernel::TILE_M;
+                std::vector<ggml_bf16_t> a_pad;
+                const ggml_bf16_t* a_ptr = static_cast<const ggml_bf16_t*>(a_arr.data());
+                if (m_padded != m) {
+                  a_pad.assign(static_cast<size_t>(m_padded) * k, ggml_bf16_t{0});
+                  std::memcpy(a_pad.data(), a_arr.data(), sizeof(ggml_bf16_t) * static_cast<size_t>(m) * k);
+                  a_ptr = a_pad.data();
+                }
+                void* cp = alloc64(sizeof(float) * static_cast<size_t>(m) * n);
+                py::capsule owner(cp, [](void* p) { std::free(p); });
+                py::array out = py::array_t<float>(std::vector<py::ssize_t>{m, n},
+                                                   std::vector<py::ssize_t>{static_cast<py::ssize_t>(n) * 4, 4},
+                                                   static_cast<const float*>(cp), owner);
+                IqBufferB bb(n, k, nullptr);
+                bb.set_data(const_cast<void*>(b_arr.data()), const_cast<void*>(d_arr.data()));
+                // BufferB is parameterised on the kernel type, so the scalar
+                // reference kernel needs its own (same-layout) view of the bytes.
+                typename IqKernelRef::BufferB bb_ref(n, k, nullptr);
+                bb_ref.set_data(const_cast<void*>(b_arr.data()), const_cast<void*>(d_arr.data()));
+                auto [n_start, n_end] = IqKernel::split_range_n(n, ith, nth);
+                amx::iq_amx_ring_cfg() = amx::iq_amx_ring_cfg_from_env();
+                {
+                  py::gil_scoped_release release;
+                  // dec = 0 runs the scalar reference decoder, 1 (default) the
+                  // vectorised one; both staging tiles are bit-identical, so the
+                  // result differs only in speed (see the P1b2a report).
+                  if (dec == 0) {
+                    amx::iq_amx_mat_mul_fp32_out<IqKernelRef>(m, n, k, a_ptr, k, &bb_ref, static_cast<float*>(cp), n,
+                                                             n_start, n_end);
+                  } else {
+                    amx::iq_amx_mat_mul_fp32_out<IqKernel>(m, n, k, a_ptr, k, &bb, static_cast<float*>(cp), n, n_start,
+                                                          n_end);
+                  }
+                }
+                return out;
+              },
+              py::arg("a"), py::arg("packed_b"), py::arg("d"), py::arg("n"), py::arg("k"), py::arg("ith") = 0,
+              py::arg("nth") = 1, py::arg("dec") = 1,
+              "IQ3_XXS x BF16 GEMM on AMX tiles: a [m, k] bf16 bits -> fp32 [m, n].");
+    }
+
+    // =======================================================================
+    // P1b2b: IQ2_XS / IQ2_S / IQ3_S / GGUF MXFP4.  Same kernel template
+    // (GemmKernel224IQ2AMXImpl<N_MT, Decoder>) and the same debug surface as
+    // IQ2_XXS/IQ3_XXS above, registered from one generic lambda so the four
+    // formats cannot drift apart:
+    //
+    //   packed_b_bytes_<tag>(n, k) / packed_d_bytes_<tag>(n, k)
+    //   pack_<tag>(raw u8 [n, k/kBlockValues*kBlockBytes], n, k[, ith, nth])
+    //       -> (b u8, d)   d is float16 for IQ2_XS/IQ2_S/IQ3_S (fp16 block
+    //          scale) and uint8 for MXFP4 (one UE8M0 code per 32-value group)
+    //   decode_<tag>(raw, n, k, dec=1)      -> u16 [n, k] (bf16 bit pattern)
+    //   decode_packed_<tag>(b, d, n, k, dec=1) -> u16 [n, k]
+    //   gemm_<tag>(a u16 [m, k], b, d, n, k, ith=0, nth=1, dec=1) -> f32 [m, n]
+    //
+    // `dec = 0` runs the format's scalar reference decoder, 1 (default) its
+    // vectorised one; both staging tiles are bit-identical, so `dec` only trades
+    // speed for the ability to A/B the decoders.
+    // =======================================================================
+    {
+      // C-contiguous, no dtype coercion: every array is validated by element size
+      // or by total bytes, so a wrongly typed scale array cannot be reinterpreted.
+      auto as_c_any = [](const py::object& obj, const char* what) {
+        py::array arr = py::array::ensure(obj);
+        if (!arr) throw std::runtime_error(std::string(what) + ": expected a numpy array");
+        if (!(arr.flags() & py::array::c_style)) {
+          throw std::runtime_error(std::string(what) + ": array must be C-contiguous");
+        }
+        return arr;
+      };
+
+      // One instantiation per weight format: K is the vectorised kernel, KRef the
+      // scalar-decode A/B reference (same BufferB layout, DEC = 0).
+      struct TagIQ2XS {
+        using K = amx::GemmKernel224IQ2XSAMX;
+        using KRef = amx::GemmKernel224IQ2XSRefAMX;
+      };
+      struct TagIQ2S {
+        using K = amx::GemmKernel224IQ2SAMX;
+        using KRef = amx::GemmKernel224IQ2SRefAMX;
+      };
+      struct TagIQ3S {
+        using K = amx::GemmKernel224IQ3SAMX;
+        using KRef = amx::GemmKernel224IQ3SRefAMX;
+      };
+      struct TagMXFP4 {
+        using K = amx::GemmKernel224IQMXFP4AMX;
+        using KRef = amx::GemmKernel224IQMXFP4RefAMX;
+      };
+
+      auto reg = [&](const std::string& tag, auto ktag) {
+        using K = typename decltype(ktag)::K;
+        using KRef = typename decltype(ktag)::KRef;
+        using B = typename K::BufferB;
+        const std::string name = tag + "_";
+        const int block_values = K::Decoder::kBlockValues;
+
+        iq.attr((tag + "_BLOCK_VALUES").c_str()) = block_values;
+        iq.attr((tag + "_BLOCK_BYTES").c_str()) = K::Decoder::kBlockBytes;
+        iq.attr((tag + "_RAW_GROUP_BYTES").c_str()) = K::Decoder::kRawGroupBytes;
+        iq.attr((tag + "_PACKED_GROUP_BYTES").c_str()) = K::Decoder::kGroupBytes;
+        iq.attr((tag + "_SCALE_BYTES").c_str()) = K::Decoder::kScaleBytes;
+        iq.attr((tag + "_PACKED_LAYOUT").c_str()) =
+            std::string("b[n/16][k/32][16][") + std::to_string(K::Decoder::kRawGroupBytes) + "] u8 + d[n/16][k/" +
+            std::to_string(K::Decoder::kScaleBlockValues) + "][16] " +
+            (K::Decoder::kScaleBytes == 2 ? "f16" : "u8");
+        iq.attr((tag + "_WEIGHT_LAYOUT").c_str()) = tag + "-amx-vnni-v1";
+        iq.attr((tag + "_KERNEL").c_str()) = K::name();
+        iq.attr((tag + "_REF_KERNEL").c_str()) = KRef::name() + "/scalar-decode";
+        iq.attr((tag + "_PACKED_DECODE_VARIANTS").c_str()) = 2;
+
+        iq.def(("packed_b_bytes_" + tag).c_str(),
+               [](int n, int k) -> py::ssize_t { return static_cast<py::ssize_t>(B::b_bytes(n, k)); },
+               py::arg("n"), py::arg("k"));
+        iq.def(("packed_d_bytes_" + tag).c_str(),
+               [](int n, int k) -> py::ssize_t { return static_cast<py::ssize_t>(B::d_bytes(n, k)); },
+               py::arg("n"), py::arg("k"));
+
+        iq.def(
+            ("pack_" + tag).c_str(),
+            [alloc64, as_c_any, tag, block_values](const py::object& raw_obj, int n, int k, int ith, int nth) {
+              if (n <= 0 || k <= 0 || n % 16 != 0 || k % block_values != 0) {
+                throw std::runtime_error("pack_" + tag + ": n must be a multiple of 16 and k a multiple of " +
+                                         std::to_string(block_values));
+              }
+              const size_t row_bytes =
+                  static_cast<size_t>(k / K::Decoder::kBlockValues) * K::Decoder::kBlockBytes;
+              py::array raw = as_c_any(raw_obj, "raw");
+              if (raw.itemsize() != 1) throw std::runtime_error("pack_" + tag + ": raw must be uint8");
+              if (static_cast<size_t>(raw.size()) < static_cast<size_t>(n) * row_bytes) {
+                throw std::runtime_error("pack_" + tag + ": raw has " + std::to_string(raw.size()) +
+                                         " bytes, need " + std::to_string(static_cast<size_t>(n) * row_bytes));
+              }
+              const size_t b_bytes = B::b_bytes(n, k);
+              const size_t d_bytes = B::d_bytes(n, k);
+              void* bp = alloc64(b_bytes);
+              void* dp = alloc64(d_bytes);
+              py::capsule b_owner(bp, [](void* p) { std::free(p); });
+              py::capsule d_owner(dp, [](void* p) { std::free(p); });
+              B bb(n, k, nullptr);
+              bb.set_data(bp, dp);
+              {
+                py::gil_scoped_release release;
+                bb.from_raw_mat_strided(static_cast<const uint8_t*>(raw.data()), row_bytes, 0, 0, ith, nth);
+              }
+              py::array b_arr = py::array_t<uint8_t>(std::vector<py::ssize_t>{static_cast<py::ssize_t>(b_bytes)},
+                                                     std::vector<py::ssize_t>{1}, static_cast<const uint8_t*>(bp),
+                                                     b_owner);
+              py::array d_arr =
+                  (K::Decoder::kScaleBytes == 2)
+                      ? py::array(py::dtype("float16"),
+                                  std::vector<py::ssize_t>{static_cast<py::ssize_t>(d_bytes / 2)},
+                                  std::vector<py::ssize_t>{2}, dp, d_owner)
+                      : py::array(py::dtype("uint8"), std::vector<py::ssize_t>{static_cast<py::ssize_t>(d_bytes)},
+                                  std::vector<py::ssize_t>{1}, dp, d_owner);
+              return py::make_tuple(b_arr, d_arr);
+            },
+            py::arg("raw"), py::arg("n"), py::arg("k"), py::arg("ith") = 0, py::arg("nth") = 1,
+            ("Pack row-major GGUF " + tag + " blocks into the AMX VNNI-chunk layout (b, d).").c_str());
+
+        iq.def(
+            ("decode_" + tag).c_str(),
+            [alloc64, as_c_any, tag, block_values](const py::object& raw_obj, int n, int k, int dec) {
+              if (n <= 0 || k <= 0 || n % 16 != 0 || k % block_values != 0) {
+                throw std::runtime_error("decode_" + tag + ": n must be a multiple of 16 and k a multiple of " +
+                                         std::to_string(block_values));
+              }
+              const size_t row_bytes =
+                  static_cast<size_t>(k / K::Decoder::kBlockValues) * K::Decoder::kBlockBytes;
+              py::array raw = as_c_any(raw_obj, "raw");
+              if (raw.itemsize() != 1) throw std::runtime_error("decode_" + tag + ": raw must be uint8");
+              if (static_cast<size_t>(raw.size()) < static_cast<size_t>(n) * row_bytes) {
+                throw std::runtime_error("decode_" + tag + ": raw buffer too small");
+              }
+              void* op = alloc64(sizeof(uint16_t) * static_cast<size_t>(n) * k);
+              py::capsule owner(op, [](void* p) { std::free(p); });
+              py::array out = py::array_t<uint16_t>(
+                  std::vector<py::ssize_t>{n, k}, std::vector<py::ssize_t>{static_cast<py::ssize_t>(k) * 2, 2},
+                  static_cast<const uint16_t*>(op), owner);
+              {
+                py::gil_scoped_release release;
+                if (dec == 0) {
+                  amx::iq_amx_decode_raw_to_mat<K, 0>(static_cast<const uint8_t*>(raw.data()), row_bytes, n, k,
+                                                      reinterpret_cast<ggml_bf16_t*>(op), k);
+                } else {
+                  amx::iq_amx_decode_raw_to_mat<K, 1>(static_cast<const uint8_t*>(raw.data()), row_bytes, n, k,
+                                                      reinterpret_cast<ggml_bf16_t*>(op), k);
+                }
+              }
+              return out;
+            },
+            py::arg("raw"), py::arg("n"), py::arg("k"), py::arg("dec") = 1,
+            ("Decode raw GGUF " + tag + " rows to a row-major bf16 matrix (uint16 bit pattern).").c_str());
+
+        iq.def(
+            ("decode_packed_" + tag).c_str(),
+            [alloc64, as_c_any, tag, block_values](const py::object& b_obj, const py::object& d_obj, int n, int k, int dec) {
+              if (n <= 0 || k <= 0 || n % 16 != 0 || k % block_values != 0) {
+                throw std::runtime_error("decode_packed_" + tag + ": n must be a multiple of 16 and k a multiple of " +
+                                         std::to_string(block_values));
+              }
+              py::array b_arr = as_c_any(b_obj, "packed_b");
+              py::array d_arr = as_c_any(d_obj, "d");
+              if (static_cast<size_t>(b_arr.size()) * b_arr.itemsize() < B::b_bytes(n, k)) {
+                throw std::runtime_error("decode_packed_" + tag + ": packed_b too small");
+              }
+              if (static_cast<size_t>(d_arr.size()) * d_arr.itemsize() < B::d_bytes(n, k)) {
+                throw std::runtime_error("decode_packed_" + tag + ": d too small");
+              }
+              void* op = alloc64(sizeof(uint16_t) * static_cast<size_t>(n) * k);
+              py::capsule owner(op, [](void* p) { std::free(p); });
+              py::array out = py::array_t<uint16_t>(
+                  std::vector<py::ssize_t>{n, k}, std::vector<py::ssize_t>{static_cast<py::ssize_t>(k) * 2, 2},
+                  static_cast<const uint16_t*>(op), owner);
+              B bb(n, k, nullptr);
+              bb.set_data(const_cast<void*>(b_arr.data()), const_cast<void*>(d_arr.data()));
+              {
+                py::gil_scoped_release release;
+                if (dec == 0) {
+                  amx::iq_amx_decode_packed_to_mat<K, 0>(&bb, n, k, reinterpret_cast<ggml_bf16_t*>(op), k);
+                } else {
+                  amx::iq_amx_decode_packed_to_mat<K, 1>(&bb, n, k, reinterpret_cast<ggml_bf16_t*>(op), k);
+                }
+              }
+              return out;
+            },
+            py::arg("packed_b"), py::arg("d"), py::arg("n"), py::arg("k"), py::arg("dec") = 1,
+            ("Decode a packed " + tag + " BufferB to a row-major bf16 matrix (uint16 bit pattern).").c_str());
+
+        iq.def(
+            ("gemm_" + tag).c_str(),
+            [alloc64, as_c_any, tag, block_values](const py::object& a_obj, const py::object& b_obj, const py::object& d_obj, int n, int k,
+                                int ith, int nth, int dec) {
+              // Tile config is per-thread state: set it once per calling thread.
+              static thread_local bool cfg_ready = false;
+              if (!cfg_ready) {
+                if (!amx::enable_amx())
+                  throw std::runtime_error("gemm_" + tag + ": AMX-BF16 (XTILEDATA) is unavailable");
+                K::config();
+                cfg_ready = true;
+              }
+              py::array a_arr = as_c_any(a_obj, "a");
+              py::array b_arr = as_c_any(b_obj, "packed_b");
+              py::array d_arr = as_c_any(d_obj, "d");
+              if (a_arr.itemsize() != 2) throw std::runtime_error("gemm_" + tag + ": a must be bf16 (uint16)");
+              if (a_arr.ndim() != 2 || a_arr.shape(1) != k) {
+                throw std::runtime_error("gemm_" + tag + ": a must be 2-D [m, k] with k columns");
+              }
+              if (n % 16 != 0 || k % block_values != 0) {
+                throw std::runtime_error("gemm_" + tag + ": n must be a multiple of 16 and k a multiple of " +
+                                         std::to_string(block_values));
+              }
+              if (static_cast<size_t>(b_arr.size()) * b_arr.itemsize() < B::b_bytes(n, k)) {
+                throw std::runtime_error("gemm_" + tag + ": packed_b too small");
+              }
+              if (static_cast<size_t>(d_arr.size()) * d_arr.itemsize() < B::d_bytes(n, k)) {
+                throw std::runtime_error("gemm_" + tag + ": d too small");
+              }
+              const int m = static_cast<int>(a_arr.shape(0));
+              // AMX loads A as whole 16-row tiles, so the kernel reads
+              // ceil(m/16)*16 rows even when m is smaller; pad the heap copy.
+              const int m_padded = (m + K::TILE_M - 1) / K::TILE_M * K::TILE_M;
+              std::vector<ggml_bf16_t> a_pad;
+              const ggml_bf16_t* a_ptr = static_cast<const ggml_bf16_t*>(a_arr.data());
+              if (m_padded != m) {
+                a_pad.assign(static_cast<size_t>(m_padded) * k, ggml_bf16_t{0});
+                std::memcpy(a_pad.data(), a_arr.data(), sizeof(ggml_bf16_t) * static_cast<size_t>(m) * k);
+                a_ptr = a_pad.data();
+              }
+              void* cp = alloc64(sizeof(float) * static_cast<size_t>(m) * n);
+              py::capsule owner(cp, [](void* p) { std::free(p); });
+              py::array out = py::array_t<float>(std::vector<py::ssize_t>{m, n},
+                                                 std::vector<py::ssize_t>{static_cast<py::ssize_t>(n) * 4, 4},
+                                                 static_cast<const float*>(cp), owner);
+              B bb(n, k, nullptr);
+              bb.set_data(const_cast<void*>(b_arr.data()), const_cast<void*>(d_arr.data()));
+              // BufferB is parameterised on the kernel type, so the scalar
+              // reference kernel needs its own (same-layout) view of the bytes.
+              typename KRef::BufferB bb_ref(n, k, nullptr);
+              bb_ref.set_data(const_cast<void*>(b_arr.data()), const_cast<void*>(d_arr.data()));
+              auto [n_start, n_end] = K::split_range_n(n, ith, nth);
+              amx::iq_amx_ring_cfg() = amx::iq_amx_ring_cfg_from_env();
+              {
+                py::gil_scoped_release release;
+                if (dec == 0) {
+                  amx::iq_amx_mat_mul_fp32_out<KRef>(m, n, k, a_ptr, k, &bb_ref, static_cast<float*>(cp), n, n_start,
+                                                     n_end);
+                } else {
+                  amx::iq_amx_mat_mul_fp32_out<K>(m, n, k, a_ptr, k, &bb, static_cast<float*>(cp), n, n_start, n_end);
+                }
+              }
+              return out;
+            },
+            py::arg("a"), py::arg("packed_b"), py::arg("d"), py::arg("n"), py::arg("k"), py::arg("ith") = 0,
+            py::arg("nth") = 1, py::arg("dec") = 1,
+            (tag + " x BF16 GEMM on AMX tiles: a [m, k] bf16 bits -> fp32 [m, n].").c_str());
+      };
+
+      reg("iq2_xs", TagIQ2XS{});
+      reg("iq2_s", TagIQ2S{});
+      reg("iq3_s", TagIQ3S{});
+      reg("mxfp4", TagMXFP4{});
+    }
+
+  }
+#endif  // __x86_64__ && USE_AMX_AVX_KERNEL && HAVE_AMX
 
   auto kvcache_module = m.def_submodule("kvcache");
 

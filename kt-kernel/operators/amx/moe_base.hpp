@@ -19,12 +19,13 @@
 #endif
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
+#include <cstdlib>
 #include <cstdint>
 #include <cstdio>
-#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -50,6 +51,33 @@ class AMX_MOE_BASE {
   ggml_bf16_t* m_local_gate_output_ = nullptr;
   ggml_bf16_t* m_local_up_output_ = nullptr;
   ggml_bf16_t* m_local_down_output_ = nullptr;
+  /// Prefill-only padded destination of the SwiGLU output, i.e. the down
+  /// projection's A operand (row pitch intermediate_size +
+  /// prefill_down_a_row_pad).  apply_activation writes it directly, so the pad
+  /// costs no copy.  Only allocated when the derived kernel asks for a non-zero
+  /// pad; decode keeps using the dense m_local_gate_output_ layout, so its path
+  /// stays byte-identical.
+  ggml_bf16_t* m_local_swiglu_output_ = nullptr;
+
+  /// AMXINT4 token-level A path (kernels with K::TOKEN_LEVEL_A): the qlen x
+  /// hidden int8 activation matrix plus the per-token fp32 scale.  It is
+  /// produced once per forward and then only gathered per expert, instead of
+  /// gathering the bf16 rows topk times and re-running amax/scale/quantise for
+  /// every (token, expert) pair.  Null for every other kernel.
+  int8_t* m_quant_a_ = nullptr;
+  float* m_quant_a_scale_ = nullptr;
+  /// expert -> token ids in gather order, i.e. position p of expert e is
+  /// token m_local_token_ids_[e][p] (ascending token order, matching the
+  /// m_local_pos_ assignment).  Only maintained by the token-level A path.
+  std::vector<std::vector<int>> m_local_token_ids_;
+  /// Set by forward_prefill while its down GEMM runs: the int4 down epilogue
+  /// then writes bf16 directly (K::FUSED_DOWN_BF16) and epilogue_down must not
+  /// run to_mat.  Decode and the SFT forward never set it.
+  bool m_prefill_down_fused_ = false;
+  /// Same for gate/up.  On by default for AMXINT4 prefill since the fused
+  /// epilogue proved bit-identical and ~1.7 ms faster at 4096 tokens;
+  /// KT_INT4_FUSED_GATEUP=0 restores the fp32 C + to_mat path for A/B.
+  bool m_prefill_gate_up_fused_ = false;
 
   std::vector<std::vector<int>> m_local_pos_;
   std::vector<int> m_local_num_;
@@ -58,6 +86,7 @@ class AMX_MOE_BASE {
   std::vector<ggml_bf16_t*> m_local_gate_output_ptr_;
   std::vector<ggml_bf16_t*> m_local_up_output_ptr_;
   std::vector<ggml_bf16_t*> m_local_down_output_ptr_;
+  std::vector<ggml_bf16_t*> m_local_swiglu_output_ptr_;
 
   std::vector<std::shared_ptr<typename T::BufferA>> gate_up_ba_;
   std::vector<std::shared_ptr<typename T::BufferB>> gate_bb_;
@@ -133,11 +162,23 @@ class AMX_MOE_BASE {
     const size_t k_tok = config_.num_experts_per_tok;
     const size_t H = config_.hidden_size;
     const size_t I = config_.intermediate_size;
-    mem_requests.append_pointer(&m_local_input_, sizeof(ggml_bf16_t) * k_tok * ml * H);
+    mem_requests.append_pointer(&m_local_input_, sizeof(ggml_bf16_t) * k_tok * ml * (H + Derived::prefill_a_row_pad()));
+    if constexpr (amx::token_level_a_v<T>) {
+      // One int8 row + one fp32 scale per token (a few tens of MB), replacing
+      // topk redundant bf16 quantisation passes.  m_local_input_ stays
+      // allocated because the SFT builds/fp4 kernels still gather bf16 into it
+      // (only the AMX INT4 prefill path bypasses it).
+      mem_requests.append_pointer(&m_quant_a_, sizeof(int8_t) * ml * H);
+      mem_requests.append_pointer(&m_quant_a_scale_, sizeof(float) * ml);
+    }
     if (!config_.reuse_recompute_workspace) {
       mem_requests.append_pointer(&m_local_gate_output_, sizeof(ggml_bf16_t) * k_tok * ml * I);
       mem_requests.append_pointer(&m_local_up_output_, sizeof(ggml_bf16_t) * k_tok * ml * I);
       mem_requests.append_pointer(&m_local_down_output_, sizeof(ggml_bf16_t) * k_tok * ml * H);
+      const size_t down_pad = Derived::prefill_down_a_row_pad();
+      if (down_pad != 0) {
+        mem_requests.append_pointer(&m_local_swiglu_output_, sizeof(ggml_bf16_t) * k_tok * ml * (I + down_pad));
+      }
     }
 
     m_local_pos_.resize(config_.max_len);
@@ -150,6 +191,10 @@ class AMX_MOE_BASE {
     m_local_gate_output_ptr_.resize(config_.expert_num);
     m_local_up_output_ptr_.resize(config_.expert_num);
     m_local_down_output_ptr_.resize(config_.expert_num);
+    m_local_swiglu_output_ptr_.resize(config_.expert_num);
+    if constexpr (amx::token_level_a_v<T>) {
+      m_local_token_ids_.resize(config_.expert_num);
+    }
 
     auto alloc_bb_pool = [](size_t expert_num, size_t raw_bytes, size_t& stride, size_t& total) -> void* {
       // 64B-align per-expert stride; for BF16 with n,k multiples of 32, raw_bytes is a multiple of 2048B (zero
@@ -273,12 +318,19 @@ class AMX_MOE_BASE {
 
     int activated_expert = 0;
     std::fill(m_local_num_.begin(), m_local_num_.end(), 0);
+    if constexpr (amx::token_level_a_v<T>) {
+      for (auto& tokens : m_local_token_ids_) tokens.clear();
+    }
     for (int i = 0; i < qlen; i++) {
       for (int j = 0; j < k; j++) {
         if (config_.should_skip_expert(expert_ids[i * k + j])) {
           continue;
         }
-        m_local_pos_[i][j] = m_local_num_[expert_ids[i * k + j]]++;
+        const int expert = static_cast<int>(expert_ids[i * k + j]);
+        m_local_pos_[i][j] = m_local_num_[expert]++;
+        if constexpr (amx::token_level_a_v<T>) {
+          m_local_token_ids_[expert].push_back(i);
+        }
       }
     }
 
@@ -304,11 +356,19 @@ class AMX_MOE_BASE {
     size_t used_pool_bytes_a = 0, used_pool_bytes_bc_gate = 0, used_pool_bytes_bc_up = 0, used_pool_bytes_ba_down = 0,
            used_pool_bytes_bc_down = 0;
 
+    // Padded SwiGLU destination for the down projection's A operand.  Only when
+    // the kernel asked for the pad (prefill_down_a_row_pad) and init() allocated
+    // it; otherwise the down projection reads the dense swiglu output as before.
+    const size_t down_a_pad = Derived::prefill_down_a_row_pad();
+    const bool down_a_padded = (down_a_pad != 0) && (m_local_swiglu_output_ != nullptr);
     for (int i = 0; i < config_.expert_num; i++) {
-      m_local_input_ptr_[i] = m_local_input_ + offset * config_.hidden_size;
+      m_local_input_ptr_[i] = m_local_input_ + offset * (config_.hidden_size + Derived::prefill_a_row_pad());
       m_local_gate_output_ptr_[i] = m_local_gate_output_ + offset * config_.intermediate_size;
       m_local_up_output_ptr_[i] = m_local_up_output_ + offset * config_.intermediate_size;
       m_local_down_output_ptr_[i] = m_local_down_output_ + offset * config_.hidden_size;
+      if (down_a_padded) {
+        m_local_swiglu_output_ptr_[i] = m_local_swiglu_output_ + offset * (config_.intermediate_size + down_a_pad);
+      }
       offset += m_local_num_[i];
 
       if (m_local_num_[i] == 0) {
@@ -356,6 +416,13 @@ class AMX_MOE_BASE {
     assert(used_pool_bytes_ba_down <= down_ba_pool_bytes_);
     assert(used_pool_bytes_bc_down <= down_bc_pool_bytes_);
 
+    // Env-gated AMXINT4 prefill stage profile (KT_INT4_PROFILE=1).  This is
+    // independent of FORWARD_TIME_PROFILE so the split is readable without a
+    // rebuild; it is compiled only for the token-level A kernel.
+    const bool prof4 = amx::token_level_a_v<T> && int4_profile_enabled();
+    std::chrono::steady_clock::time_point pr_t[8];
+    if (prof4) pr_t[0] = std::chrono::steady_clock::now();
+
 #ifdef FORWARD_TIME_PROFILE
     {
       auto now_time = std::chrono::high_resolution_clock::now();
@@ -374,15 +441,38 @@ class AMX_MOE_BASE {
       }
     };
 
-    direct_or_pool(qlen, [&](int i) {
-      for (int j = 0; j < k; j++) {
-        if (config_.should_skip_expert(expert_ids[i * k + j])) {
-          continue;
+    auto gather_bf16_rows = [&]() {
+      direct_or_pool(qlen, [&](int i) {
+        for (int j = 0; j < k; j++) {
+          if (config_.should_skip_expert(expert_ids[i * k + j])) {
+            continue;
+          }
+          memcpy(m_local_input_ptr_[expert_ids[i * k + j]] +
+                     m_local_pos_[i][j] * (config_.hidden_size + Derived::prefill_a_row_pad()),
+                 (ggml_bf16_t*)input + i * config_.hidden_size, sizeof(ggml_bf16_t) * config_.hidden_size);
         }
-        memcpy(m_local_input_ptr_[expert_ids[i * k + j]] + m_local_pos_[i][j] * config_.hidden_size,
-               (ggml_bf16_t*)input + i * config_.hidden_size, sizeof(ggml_bf16_t) * config_.hidden_size);
+      });
+    };
+    if constexpr (amx::token_level_a_v<T>) {
+      if (int4_old_a()) {
+        gather_bf16_rows();
+      } else {
+        // Token-level A: quantise every activation row exactly once, in parallel
+        // over rows.  Each expert's A buffer then only receives the int8 bytes
+        // of its own tokens (prepare_prefill_gate_input).  This is
+        // bit-identical to the old per-expert path because the gather it
+        // replaced was a plain memcpy of the same bf16 rows.
+        direct_or_pool(qlen, [&](int i) {
+          T::BufferA::quantize_tokens(m_quant_a_ + (size_t)i * config_.hidden_size, m_quant_a_scale_ + i,
+                                      (const ggml_bf16_t*)input + (size_t)i * config_.hidden_size, 1,
+                                      config_.hidden_size);
+        });
       }
-    });
+    } else {
+      gather_bf16_rows();
+    }
+
+    if (prof4) pr_t[1] = std::chrono::steady_clock::now();
 
 #ifdef FORWARD_TIME_PROFILE
     {
@@ -394,8 +484,10 @@ class AMX_MOE_BASE {
 
     direct_or_pool(activated_expert, [this](int task_id) {
       int expert_idx = m_expert_id_map_[task_id];
-      gate_up_ba_[expert_idx]->from_mat(m_local_num_[expert_idx], m_local_input_ptr_[expert_idx], 0, 1);
+      derived()->prepare_prefill_gate_input(expert_idx);
     });
+
+    if (prof4) pr_t[2] = std::chrono::steady_clock::now();
 
 #ifdef FORWARD_TIME_PROFILE
     {
@@ -405,23 +497,46 @@ class AMX_MOE_BASE {
     }
 #endif
 
-    int nth = T::recommended_nth(config_.intermediate_size);
+#ifdef FORWARD_TIME_PROFILE
+    std::atomic<long> gemm_us_gate_up{0}, tomat_us_gate_up{0}, gemm_us_down{0}, tomat_us_down{0};
+#endif
+    int nth = derived()->prefill_gate_up_nth(config_.intermediate_size, qlen);
+    if constexpr (amx::fused_down_bf16_v<T>) {
+      m_prefill_gate_up_fused_ = int4_fused_gate_up();
+    }
     pool->do_work_stealing_job(
         nth * activated_expert * 2, [](int _) { T::config(); },
-        [this, nth, qlen](int task_id2) {
+        [this, nth, qlen
+#ifdef FORWARD_TIME_PROFILE
+         ,
+         &gemm_us_gate_up, &tomat_us_gate_up
+#endif
+    ](int task_id2) {
           int task_id = task_id2 / 2;
           bool do_up = task_id2 % 2;
           int expert_idx = m_expert_id_map_[task_id / nth];
 
           int ith = task_id % nth;
+#ifdef FORWARD_TIME_PROFILE
+          auto t0 = std::chrono::high_resolution_clock::now();
+#endif
           derived()->do_gate_up_gemm(do_up, expert_idx, ith, nth, qlen);
-          if (do_up) {
-            up_bc_[expert_idx]->to_mat(m_local_num_[expert_idx], m_local_up_output_ptr_[expert_idx], ith, nth);
-          } else {
-            gate_bc_[expert_idx]->to_mat(m_local_num_[expert_idx], m_local_gate_output_ptr_[expert_idx], ith, nth);
-          }
+#ifdef FORWARD_TIME_PROFILE
+          auto t1 = std::chrono::high_resolution_clock::now();
+#endif
+          derived()->epilogue_gate_up(do_up, expert_idx, ith, nth, qlen);
+#ifdef FORWARD_TIME_PROFILE
+          auto t2 = std::chrono::high_resolution_clock::now();
+          gemm_us_gate_up += std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count();
+          tomat_us_gate_up += std::chrono::duration_cast<std::chrono::microseconds>(t2 - t1).count();
+#endif
         },
         nullptr);
+
+    if constexpr (amx::fused_down_bf16_v<T>) {
+      m_prefill_gate_up_fused_ = false;
+    }
+    if (prof4) pr_t[3] = std::chrono::steady_clock::now();
 
 #ifdef FORWARD_TIME_PROFILE
     {
@@ -431,7 +546,17 @@ class AMX_MOE_BASE {
     }
 #endif
 
-    apply_activation(activated_expert, nth, qlen);
+    // SwiGLU goes straight into the (optionally padded) down-projection A
+    // buffer: no extra copy, and the padded row pitch de-aliases the down
+    // kernel's A-tile loads in L1 (see prefill_down_a_row_pad).
+    if (down_a_padded) {
+      apply_activation_to(activated_expert, nth, qlen, m_local_swiglu_output_ptr_,
+                          config_.intermediate_size + down_a_pad);
+    } else {
+      apply_activation(activated_expert, nth, qlen);
+    }
+
+    if (prof4) pr_t[4] = std::chrono::steady_clock::now();
 
 #ifdef FORWARD_TIME_PROFILE
     {
@@ -443,11 +568,9 @@ class AMX_MOE_BASE {
 
     pool->do_work_stealing_job(
         activated_expert, nullptr,
-        [this](int task_id) {
-          int expert_idx = m_expert_id_map_[task_id];
-          down_ba_[expert_idx]->from_mat(m_local_num_[expert_idx], m_local_gate_output_ptr_[expert_idx], 0, 1);
-        },
-        nullptr);
+        [this](int task_id) { derived()->prepare_prefill_down_input(m_expert_id_map_[task_id]); }, nullptr);
+
+    if (prof4) pr_t[5] = std::chrono::steady_clock::now();
 
 #ifdef FORWARD_TIME_PROFILE
     {
@@ -457,16 +580,44 @@ class AMX_MOE_BASE {
     }
 #endif
 
+    // The int4 down epilogue writes the bf16 output directly
+    // (GemmKernel224Int4::apply_scale_to_bf16), so epilogue_down must not run
+    // the fp32 C -> bf16 pass for this forward.  Only set while this GEMM runs:
+    // decode and the SFT forward keep the historical path.
+    if constexpr (amx::fused_down_bf16_v<T>) {
+      m_prefill_down_fused_ = true;
+    }
     nth = T::recommended_nth(config_.hidden_size);
     pool->do_work_stealing_job(
         nth * activated_expert, [](int _) { T::config(); },
-        [this, nth, qlen](int task_id) {
+        [this, nth, qlen
+#ifdef FORWARD_TIME_PROFILE
+         ,
+         &gemm_us_down, &tomat_us_down
+#endif
+    ](int task_id) {
           int expert_idx = m_expert_id_map_[task_id / nth];
           int ith = task_id % nth;
+#ifdef FORWARD_TIME_PROFILE
+          auto t0 = std::chrono::high_resolution_clock::now();
+#endif
           derived()->do_down_gemm(expert_idx, ith, nth, qlen);
-          down_bc_[expert_idx]->to_mat(m_local_num_[expert_idx], m_local_down_output_ptr_[expert_idx], ith, nth);
+#ifdef FORWARD_TIME_PROFILE
+          auto t1 = std::chrono::high_resolution_clock::now();
+#endif
+          derived()->epilogue_down(expert_idx, ith, nth, qlen);
+#ifdef FORWARD_TIME_PROFILE
+          auto t2 = std::chrono::high_resolution_clock::now();
+          gemm_us_down += std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count();
+          tomat_us_down += std::chrono::duration_cast<std::chrono::microseconds>(t2 - t1).count();
+#endif
         },
         nullptr);
+    if constexpr (amx::fused_down_bf16_v<T>) {
+      m_prefill_down_fused_ = false;
+    }
+
+    if (prof4) pr_t[6] = std::chrono::steady_clock::now();
 
 #ifdef FORWARD_TIME_PROFILE
     {
@@ -501,6 +652,20 @@ class AMX_MOE_BASE {
         },
         nullptr);
 
+    if (prof4) {
+      pr_t[7] = std::chrono::steady_clock::now();
+      auto ms = [](auto a, auto b) {
+        return std::chrono::duration_cast<std::chrono::microseconds>(b - a).count() / 1000.0;
+      };
+      printf(
+          "[int4prof] numa=%d qlen=%d experts=%d a_quant=%.2fms a_gather=%.2fms gateup=%.2fms act=%.2fms "
+          "downq=%.2fms down=%.2fms merge=%.2fms total=%.2fms\n",
+          tp_part_idx, qlen, activated_expert, ms(pr_t[0], pr_t[1]), ms(pr_t[1], pr_t[2]), ms(pr_t[2], pr_t[3]),
+          ms(pr_t[3], pr_t[4]), ms(pr_t[4], pr_t[5]), ms(pr_t[5], pr_t[6]), ms(pr_t[6], pr_t[7]),
+          ms(pr_t[0], pr_t[7]));
+      fflush(stdout);
+    }
+
 #ifdef FORWARD_TIME_PROFILE
     {
       auto now_time = std::chrono::high_resolution_clock::now();
@@ -511,10 +676,11 @@ class AMX_MOE_BASE {
     auto forward_total_time = std::chrono::duration_cast<std::chrono::microseconds>(end_time - start_time).count();
     printf(
         "Profiling Results (numa[%d]): activated_expert: %d, prepare: %ld us, cpy_input: %ld us, q_input: %ld us, "
-        "up_gate: %ld us, act: %ld us, q_down: %ld us, down: %ld us, weight: %ld us, total: %ld us, max_local_num: "
-        "%d, qlen: %d\n",
-        tp_part_idx, activated_expert, prepare_time, cpy_input_time, q_input_time, up_gate_time, act_time, q_down_time,
-        down_time, weight_time, forward_total_time, max_local_num, qlen);
+        "up_gate: %ld us [gemm %ld + tomat %ld], act: %ld us, q_down: %ld us, down: %ld us [gemm %ld + tomat %ld], "
+        "weight: %ld us, total: %ld us, max_local_num: %d, qlen: %d\n",
+        tp_part_idx, activated_expert, prepare_time, cpy_input_time, q_input_time, up_gate_time,
+        gemm_us_gate_up.load(), tomat_us_gate_up.load(), act_time, q_down_time, down_time, gemm_us_down.load(),
+        tomat_us_down.load(), weight_time, forward_total_time, max_local_num, qlen);
 #endif
   }
 
@@ -720,8 +886,138 @@ class AMX_MOE_BASE {
   }
 
  protected:
+  /// Gate/up prefill task-count hook.  The default is the per-kernel n-block
+  /// count (T::recommended_nth).  A kernel may return a finer split for shapes
+  /// where the n split, not the m split, owns the parallelism -- the AMXFP4
+  /// low-M verify path (m=1 per expert) overrides it.  Only the gate/up job
+  /// uses this; the down job keeps T::recommended_nth(hidden_size).
+  /// A/B switches for the AMXINT4 prefill optimisations (default: on).
+  /// KT_INT4_OLD_A=1 restores the bf16 gather + per-expert from_mat quantisation;
+  /// KT_INT4_OLD_DOWN=1 restores the fp32 C + BufferC::to_mat down epilogue.
+  /// Both paths are bit-compatible by construction; the switches exist so the
+  /// two can be timed/compared from one build.
+  static bool int4_old_a() {
+    static const bool v = []() {
+      const char* e = std::getenv("KT_INT4_OLD_A");
+      return e != nullptr && e[0] != '\0' && e[0] != '0';
+    }();
+    return v;
+  }
+  static bool int4_old_down() {
+    static const bool v = []() {
+      const char* e = std::getenv("KT_INT4_OLD_DOWN");
+      return e != nullptr && e[0] != '\0' && e[0] != '0';
+    }();
+    return v;
+  }
+  /// Fuse the gate/up bf16 epilogue (default ON; KT_INT4_FUSED_GATEUP=0 off).
+  static bool int4_fused_gate_up() {
+    static const bool v = []() {
+      const char* e = std::getenv("KT_INT4_FUSED_GATEUP");
+      return e == nullptr || e[0] == '\0' || e[0] != '0';
+    }();
+    return v;
+  }
+  /// AMX/vec crossover for the AMXINT4 GEMMs: qlen >= this uses the AMX kernel,
+  /// below it the AVX-512 vec kernel.  Default 0 (always AMX): with the B
+  /// pipeline + stack-C epilogue the AMX kernel beat the vec kernel at every
+  /// measured qlen (1/16/64/128/256/512/1024), so the old 4*E/topk=256 formula
+  /// no longer marks a useful crossover.  KT_INT4_AMX_MIN_QLEN overrides it
+  /// (0 = always AMX, huge = always vec) for A/B.
+  static int int4_amx_min_qlen() {
+    static const int v = []() {
+      const char* e = std::getenv("KT_INT4_AMX_MIN_QLEN");
+      return (e != nullptr && e[0] != '\0') ? std::atoi(e) : 0;
+    }();
+    return v;
+  }
+
+  /// KT_INT4_PROFILE=1 enables the per-forward AMXINT4 prefill stage print.
+  static bool int4_profile_enabled() {
+    static const bool enabled = []() {
+      const char* e = std::getenv("KT_INT4_PROFILE");
+      return e != nullptr && e[0] != '\0' && e[0] != '0';
+    }();
+    return enabled;
+  }
+
+  int prefill_gate_up_nth(int n, int qlen) const {
+    (void)qlen;
+    return T::recommended_nth(n);
+  }
+
+  /// Extra bf16 elements per row of the gathered prefill activation matrix
+  /// (m_local_input_, the gate/up A operand).  The AMXFP4 kernel sets 32 so the
+  /// A-tile loads of the up to 6 m tiles of one k step land in different L1
+  /// sets: with the dense stride (k = 5120 -> 10240 B = 160 cache lines) the 16
+  /// rows of a tile map onto 2 sets and every m tile onto the same 2 sets,
+  /// which thrashes the 12-way L1d and costs ~65 cycles per k step.  0 keeps
+  /// the dense layout that BufferA::from_mat and the other kernels expect.
+  static constexpr size_t prefill_a_row_pad() { return 0; }
+
+  /// Extra bf16 elements per row of the *down* projection's A operand (the
+  /// SwiGLU output).  Same L1-set argument as prefill_a_row_pad: the AMXFP4
+  /// kernel asks for 32 and then reads the padded swiglu buffer with
+  /// lda = intermediate_size + 32, which costs no repack and no copy because
+  /// apply_activation writes the padded layout directly.  0 keeps the dense
+  /// in-place swiglu layout that every other kernel uses.
+  static constexpr size_t prefill_down_a_row_pad() { return 0; }
+
   Derived* derived() { return static_cast<Derived*>(this); }
   const Derived* derived_const() const { return static_cast<const Derived*>(this); }
+
+  /// Prefill hooks: the default repacks the gathered activations into the
+  /// k-tiled BufferA layout.  Kernels that read A directly out of the gathered
+  /// m x k block (lda = k) override these as no-ops.
+  void prepare_prefill_gate_input(int expert_idx) {
+    if constexpr (amx::token_level_a_v<T>) {
+      if (!int4_old_a()) {
+        gate_up_ba_[expert_idx]->from_int8_rows(m_quant_a_, m_quant_a_scale_,
+                                                m_local_token_ids_[expert_idx].data(),
+                                                m_local_num_[expert_idx]);
+        return;
+      }
+    }
+    gate_up_ba_[expert_idx]->from_mat(m_local_num_[expert_idx], m_local_input_ptr_[expert_idx], 0, 1);
+  }
+
+  void prepare_prefill_down_input(int expert_idx) {
+    down_ba_[expert_idx]->from_mat(m_local_num_[expert_idx], m_local_gate_output_ptr_[expert_idx], 0, 1);
+  }
+
+  /// Epilogue hooks: the default converts the fp32 C buffer to BF16 (to_mat).
+  /// Kernels whose epilogue already wrote BF16 inside the GEMM override these.
+  void epilogue_gate_up(bool do_up, int expert_idx, int ith, int nth, int qlen) {
+    (void)qlen;
+    if constexpr (amx::fused_down_bf16_v<T>) {
+      if (m_prefill_gate_up_fused_) {
+        (void)expert_idx;
+        (void)ith;
+        (void)nth;
+        return;
+      }
+    }
+    if (do_up) {
+      up_bc_[expert_idx]->to_mat(m_local_num_[expert_idx], m_local_up_output_ptr_[expert_idx], ith, nth);
+    } else {
+      gate_bc_[expert_idx]->to_mat(m_local_num_[expert_idx], m_local_gate_output_ptr_[expert_idx], ith, nth);
+    }
+  }
+
+  void epilogue_down(int expert_idx, int ith, int nth, int qlen) {
+    (void)qlen;
+    if constexpr (amx::fused_down_bf16_v<T>) {
+      if (!int4_old_down()) {
+        // forward_prefill's down GEMM already wrote bf16 through the fused
+        // epilogue (apply_scale_to_bf16); nothing left to convert.
+        (void)expert_idx;
+        (void)ith;
+        (void)nth;
+        return;
+      }
+    }
+    down_bc_[expert_idx]->to_mat(m_local_num_[expert_idx], m_local_down_output_ptr_[expert_idx], ith, nth);
+  }
 
   void prepare_decode_gate_input(int expert_idx, int qlen, const void* input) {
     gate_up_ba_[expert_idx]->from_mat(qlen, (ggml_bf16_t*)input, 0, 1);
@@ -768,16 +1064,18 @@ class AMX_MOE_BASE {
     apply_activation_to(activated_expert, nth, qlen, m_local_gate_output_ptr_);
   }
 
-  void apply_activation_to(int activated_expert, int nth, int qlen, const std::vector<ggml_bf16_t*>& destination_ptrs) {
+  void apply_activation_to(int activated_expert, int nth, int qlen, const std::vector<ggml_bf16_t*>& destination_ptrs,
+                           size_t dst_pitch = 0) {
     auto pool = config_.pool->get_subpool(tp_part_idx);
-    auto fn = [this, nth, &destination_ptrs](int task_id) {
+    if (dst_pitch == 0) dst_pitch = static_cast<size_t>(config_.intermediate_size);
+    auto fn = [this, nth, &destination_ptrs, dst_pitch](int task_id) {
       int expert_idx = m_expert_id_map_[task_id / nth];
       int ith = task_id % nth;
       auto [n_start, n_end] = T::split_range_n(config_.intermediate_size, ith, nth);
       for (int i = 0; i < m_local_num_[expert_idx]; i++) {
         ggml_bf16_t* gate_output_ptr = &m_local_gate_output_ptr_[expert_idx][i * config_.intermediate_size];
         ggml_bf16_t* up_output_ptr = &m_local_up_output_ptr_[expert_idx][i * config_.intermediate_size];
-        ggml_bf16_t* destination_ptr = &destination_ptrs[expert_idx][i * config_.intermediate_size];
+        ggml_bf16_t* destination_ptr = &destination_ptrs[expert_idx][i * dst_pitch];
         for (int j = n_start; j < n_end; j += 32) {
           __m512 gate_val0, gate_val1, up_val0, up_val1;
           avx512_32xbf16_to_32xfp32((__m512i*)(gate_output_ptr + j), &gate_val0, &gate_val1);
@@ -854,17 +1152,35 @@ class TP_MOE<AMX_MOE_BASE<T, Derived>> : public TP_MOE_Common<AMX_MOE_BASE<T, De
 
     auto pool = config.pool;
 
-    auto direct_or_pool = [&](int count, auto&& fn) {
-      if (qlen < 10) {
-        for (int i = 0; i < count; i++) {
-          fn(i);
+    // The 4 -> 1 NUMA partial-sum combine used to run on WorkerPool's public
+    // do_work_stealing_job, which always dispatches to subpool 0 (16 of the 64
+    // threads).  This spreads the token range over every subpool instead: each
+    // token's adds are unchanged and in the same order, so the output stays
+    // bit-identical.  On by default for prefill-sized batches; the env
+    // KT_AMXFP4_MERGE_MT=0 restores the single-subpool combine for A/B.
+    const char* merge_mt_env = std::getenv("KT_AMXFP4_MERGE_MT");
+    const bool merge_mt = (merge_mt_env == nullptr || merge_mt_env[0] != '0') && qlen >= 64;
+    if (merge_mt) {
+      const int nsub = static_cast<int>(pool->config.subpool_count);
+      pool->dispense_backend()->do_numa_job([&](int numa_id) {
+        const int lo = static_cast<int>(static_cast<long>(qlen) * numa_id / nsub);
+        const int hi = static_cast<int>(static_cast<long>(qlen) * (numa_id + 1) / nsub);
+        auto sub = pool->get_subpool(numa_id);
+        sub->do_work_stealing_job(hi - lo, nullptr, [&](int k) { merge_fn(lo + k); }, nullptr);
+      });
+    } else {
+      auto direct_or_pool = [&](int count, auto&& fn) {
+        if (qlen < 10) {
+          for (int i = 0; i < count; i++) {
+            fn(i);
+          }
+        } else {
+          pool->do_work_stealing_job(count, nullptr, fn, nullptr);
         }
-      } else {
-        pool->do_work_stealing_job(count, nullptr, fn, nullptr);
-      }
-    };
+      };
 
-    direct_or_pool(qlen, merge_fn);
+      direct_or_pool(qlen, merge_fn);
+    }
   }
 
   void merge_results(int qlen, void* output) override { merge_results(qlen, output, false); }

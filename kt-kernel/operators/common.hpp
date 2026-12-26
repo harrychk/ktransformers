@@ -324,6 +324,16 @@ struct GeneralMOEConfig {
   // Origin: kt-sglang 耦合 (carries the V4-2604B limit set by sglang side).
   float swiglu_limit = 0.0f;
 
+  // Full (unsharded) intermediate size of the checkpoint tensor, for
+  // cross-process CPU-expert TP of the AMX-IQ GGUF MoE (`--kt-cpu-expert-tp
+  // shard`).  In that layout `intermediate_size` above is this rank's local
+  // 256-value-block slice and the per-expert gate/up/down pointers are already
+  // offset into it, but each `down` row is still pitched by the *full*
+  // checkpoint intermediate size (zero-copy GGUF mmap, no re-layout), so the
+  // IQ packer must not infer the source pitch from the local size.  0 (default)
+  // means "unsharded": source pitch == intermediate_size.
+  int source_intermediate_size = 0;
+
   // MiniMax M3 "swigluoai" activation: gate * sigmoid(gate * alpha) * (up + 1).
   // When alpha > 0, act_fn uses the swigluoai formula with symmetric clamp on
   // both gate and up (±swiglu_limit). 0.0f = disabled (standard silu path).

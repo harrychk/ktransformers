@@ -1,0 +1,2993 @@
+#ifndef AMX_IQ_AMX_KERNEL_HPP
+#define AMX_IQ_AMX_KERNEL_HPP
+
+/**
+ * @file amx_iq_amx_kernel.hpp
+ * @brief GGUF "true 2-bit" (IQ2_XXS) MoE GEMM on Intel AMX (tdpbf16ps) with the
+ *        IQ2_XXS -> BF16 decode fused into the K loop.
+ *
+ * Companion of operators/amx/la/amx_fp4_amx_kernel.hpp: MXFP4 keeps its packed
+ * E2M1 nibbles resident and decodes them in registers; this header does the same
+ * for the GGUF IQ2/IQ3 block formats, starting with IQ2_XXS (2.0625 bpw).
+ *
+ * The GGUF UD-Q2_K_XL checkpoint stores gate/up as IQ2_XXS (66 B per 256 values,
+ * 0.258 B/value) and down as IQ3_XXS.  Materialising those weights as BF16 would
+ * cost 27.2 GB for the layer; keeping the GGUF blocks resident costs 3.5 GB for
+ * all 384 experts and needs no conversion pass, exactly like the MXFP4 AMX path.
+ *
+ * ---------------------------------------------------------------------------
+ * IQ2_XXS on-disk format (GGML_TYPE_IQ2_XXS, ggml-quants.c:3311)
+ * ---------------------------------------------------------------------------
+ * One block = 256 values = 66 B:
+ *   d    : fp16, 2 B  -- super-block scale (shared by all 256 values)
+ *   qs   : 64 B       -- 8 sub-blocks of 32 values, 8 B each
+ * A 32-value sub-block (8 B) is
+ *   qs[0..3] : 4 x uint8 grid index into iq2xxs_grid[256]
+ *   qs[4..7] : uint32 LE: 4 x 7-bit sign code (bits 0-6, 7-13, 14-20, 21-27)
+ *              and the 4-bit sub-block scale sc (bits 28-31)
+ * and dequantises to
+ *   y[8*l + j] = d * (0.5 + sc) * 0.25 * iq2xxs_grid[idx_l][j] * (+-1)
+ * with the sign of value j taken from bit j of ksigns_iq2xs[sign_code_l].
+ * iq2xxs_grid only contains the byte values {8, 25, 43}.
+ *
+ * ---------------------------------------------------------------------------
+ * BufferB layout
+ * ---------------------------------------------------------------------------
+ * AMX's tdpbf16ps consumes B as a VNNI tile: 16 rows (k pairs) x 16 output rows
+ * n, row kp = [n0 k=2kp, n0 k=2kp+1, n1 k=2kp, n1 k=2kp+1, ...].  The packed
+ * bytes are therefore transposed once at weight-load time into
+ *
+ *   b[((nb * (k/32) + g) * 16 + j) * 8 + t] = GGUF block byte 8*g + t of row nb*16 + j
+ *
+ * i.e. per (16-row block nb, 32-value group g) the 16 rows' 8-byte sub-blocks sit
+ * contiguously (16 * 8 = 128 B), so one group's decode reads exactly 128 B plus
+ * its 16 fp16 scales.  The scales are repacked as
+ *
+ *   d[(nb * (k/256) + kb) * 16 + j] = fp16 d of row nb*16 + j, 256-block kb
+ *
+ * (`kb = g / 8`), one fp16 per (row, 256-value block) as the format dictates.
+ * required_size() covers both regions, 64-byte aligned.
+ *
+ * ---------------------------------------------------------------------------
+ * Decode
+ * ---------------------------------------------------------------------------
+ * decode_group_iq2_xxs() turns one (nb, g) group (128 B + 16 d) into the same
+ * 1 KB staging tile the MXFP4 kernel produces:
+ *
+ *   staging[kp*32 + 2*j + t] = value(row j, k = 2*kp + t)      (bf16)
+ *
+ * which is bit-exact with GGML's fp32 dequantise + round-to-nearest-even to
+ * BF16: the scale is a single fp32 multiply `d * (0.5 + sc) * 0.25` (identical
+ * to `d * (2*sc+1) / 8`, since 2*(0.5+sc) and 1/8 are exact power-of-two
+ * rescalings), the grid byte is an exact small integer, and the sign is an exact
+ * negation (applied as an XOR of the BF16 sign bit, hence also correct for -0.0).
+ *
+ * P1a keeps the decoder scalar (correctness first; the report carries the
+ * measured throughput).  The *shape* of the loop is already the final one:
+ * `Decoder::decode_group(chunks, scales, out)` is the only format-specific code
+ * inside the GEMM, so P1b/P2 can vectorise it (VBMI byte permutes + a 3-entry
+ * per-row LUT, exactly like the FP4 kernel) or add the other five formats
+ * without touching the tile loop.
+ *
+ * Measured on the P1a host (Xeon 6530, one thread, real layer-6 gate rows):
+ * ~1.1 Gvalues/s == 0.29 GB/s of raw GGUF bytes, i.e. the decode is ~15x the
+ * cost of the tdpbf16ps it feeds at m = 1 and is the binding constraint on the
+ * layer-level decode time.  Two safe scalar wins are already in (3-entry bf16
+ * LUT per row instead of 32 float multiplies + bf16 converts, and unrolled
+ * l/p loops: ~4.7x over the naive form); the remaining ~6-8x needs the
+ * vectorised decoder.
+ *
+ * ---------------------------------------------------------------------------
+ * Template slots reserved for P1b (the other 5 GGUF/FP4 decoders)
+ * ---------------------------------------------------------------------------
+ * A weight format is a *policy struct* with the constants and two hooks below;
+ * GemmKernel224IQ2AMXImpl<M_TILES, Decoder> is parameterised on it:
+ *
+ *   kBlockValues/kBlockBytes   values and on-disk bytes of one GGUF super-block
+ *   kGroupsPerBlock            32-value groups per super-block
+ *   kRawGroupBytes             one row's on-disk bytes for one 32-value group
+ *   kGroupBytes                16 rows x kRawGroupBytes (packed chunk block)
+ *   kScaleBlockValues/kScaleBytes  values covered by one stored scale, bytes
+ *   raw_group_offset(g)        byte offset of group g inside one raw row
+ *   read_scale(dst, row, kb)   copy this block's scale out of the raw row
+ *   decode_group(chunks, scales, out)  -> 1 KB staging tile (the only hot hook)
+ *
+ * P1a instantiates exactly one: Iq2XxsDecoder.  The declarations of the P1b
+ * policies live next to it (Iq2XsDecoder, Iq2SDecoder, Iq3XxsDecoder,
+ * Iq3SDecoder, Mxfp4Decoder); they are intentionally left incomplete so an
+ * accidental instantiation is a compile error instead of a wrong result.
+ */
+
+#include <algorithm>
+#include <array>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <stdexcept>
+#include <string>
+#include <utility>
+
+#include "amx_config.hpp"
+#include "amx_fp4_amx_kernel.hpp"  // BufferCFP32NStep16Impl (shared fp32 C buffer)
+#include "amx_raw_buffers.hpp"
+#include "amx_utils.hpp"
+
+namespace amx {
+
+// ===========================================================================
+// fp16 -> fp32 (the GGUF super-block scale `d` is an IEEE binary16)
+// ===========================================================================
+inline float iq_fp16_to_fp32(uint16_t h) {
+#if defined(__F16C__)
+  return _cvtsh_ss(h);
+#else
+  const uint32_t sign = static_cast<uint32_t>(h & 0x8000u) << 16;
+  uint32_t exponent = (h >> 10) & 0x1Fu;
+  uint32_t mantissa = h & 0x3FFu;
+  uint32_t bits;
+  if (exponent == 0) {
+    if (mantissa == 0) {
+      bits = sign;  // +-0
+    } else {        // subnormal: normalise
+      exponent = 127 - 15 + 1;
+      while ((mantissa & 0x400u) == 0) {
+        mantissa <<= 1;
+        --exponent;
+      }
+      mantissa &= 0x3FFu;
+      bits = sign | (exponent << 23) | (mantissa << 13);
+    }
+  } else if (exponent == 0x1Fu) {
+    bits = sign | 0x7F800000u | (mantissa << 13);  // inf / nan
+  } else {
+    bits = sign | ((exponent + (127 - 15)) << 23) | (mantissa << 13);
+  }
+  float value;
+  std::memcpy(&value, &bits, sizeof(value));
+  return value;
+#endif
+}
+
+// ===========================================================================
+// IQ2_XXS tables (extracted verbatim from third_party/llama.cpp/ggml-common.h
+// under GGML_COMMON_IMPL and cross-checked against the gguf-py reference; see
+// .cache/gguf_amx/P1A_REPORT.md).
+// ===========================================================================
+// iq2xxs_grid[256]: 8 packed grid bytes per entry, byte j = value j (LE).
+alignas(64) static constexpr uint64_t kIq2xxsGrid[256] = {
+    0x0808080808080808ULL, 0x080808080808082bULL, 0x0808080808081919ULL, 0x0808080808082b08ULL,
+    0x0808080808082b2bULL, 0x0808080808190819ULL, 0x0808080808191908ULL, 0x08080808082b0808ULL,
+    0x08080808082b082bULL, 0x08080808082b2b08ULL, 0x08080808082b2b2bULL, 0x0808080819080819ULL,
+    0x0808080819081908ULL, 0x0808080819190808ULL, 0x0808080819192b08ULL, 0x08080808192b0819ULL,
+    0x08080808192b1908ULL, 0x080808082b080808ULL, 0x080808082b08082bULL, 0x080808082b082b2bULL,
+    0x080808082b2b082bULL, 0x0808081908080819ULL, 0x0808081908081908ULL, 0x0808081908190808ULL,
+    0x0808081908191919ULL, 0x0808081919080808ULL, 0x080808192b081908ULL, 0x080808192b192b08ULL,
+    0x0808082b08080808ULL, 0x0808082b0808082bULL, 0x0808082b082b082bULL, 0x0808082b2b08082bULL,
+    0x0808190808080819ULL, 0x0808190808081908ULL, 0x0808190808190808ULL, 0x08081908082b0819ULL,
+    0x08081908082b1908ULL, 0x0808190819080808ULL, 0x080819081908082bULL, 0x0808190819082b08ULL,
+    0x08081908192b0808ULL, 0x080819082b080819ULL, 0x080819082b081908ULL, 0x080819082b190808ULL,
+    0x080819082b2b1908ULL, 0x0808191908080808ULL, 0x080819190808082bULL, 0x0808191908082b08ULL,
+    0x08081919082b0808ULL, 0x080819191908192bULL, 0x08081919192b2b19ULL, 0x080819192b080808ULL,
+    0x080819192b190819ULL, 0x0808192b08082b19ULL, 0x0808192b08190808ULL, 0x0808192b19080808ULL,
+    0x0808192b2b081908ULL, 0x0808192b2b2b1908ULL, 0x08082b0808080808ULL, 0x08082b0808081919ULL,
+    0x08082b0808082b08ULL, 0x08082b0808191908ULL, 0x08082b08082b2b08ULL, 0x08082b0819080819ULL,
+    0x08082b0819081908ULL, 0x08082b0819190808ULL, 0x08082b081919082bULL, 0x08082b082b082b08ULL,
+    0x08082b1908081908ULL, 0x08082b1919080808ULL, 0x08082b2b0808082bULL, 0x08082b2b08191908ULL,
+    0x0819080808080819ULL, 0x0819080808081908ULL, 0x0819080808190808ULL, 0x08190808082b0819ULL,
+    0x0819080819080808ULL, 0x08190808192b0808ULL, 0x081908082b081908ULL, 0x081908082b190808ULL,
+    0x081908082b191919ULL, 0x0819081908080808ULL, 0x0819081908082b08ULL, 0x08190819082b0808ULL,
+    0x0819081919190808ULL, 0x0819081919192b2bULL, 0x081908192b080808ULL, 0x0819082b082b1908ULL,
+    0x0819082b19081919ULL, 0x0819190808080808ULL, 0x0819190808082b08ULL, 0x08191908082b0808ULL,
+    0x08191908082b1919ULL, 0x0819190819082b19ULL, 0x081919082b080808ULL, 0x0819191908192b08ULL,
+    0x08191919192b082bULL, 0x0819192b08080808ULL, 0x0819192b0819192bULL, 0x08192b0808080819ULL,
+    0x08192b0808081908ULL, 0x08192b0808190808ULL, 0x08192b0819080808ULL, 0x08192b082b080819ULL,
+    0x08192b1908080808ULL, 0x08192b1908081919ULL, 0x08192b192b2b0808ULL, 0x08192b2b19190819ULL,
+    0x082b080808080808ULL, 0x082b08080808082bULL, 0x082b080808082b2bULL, 0x082b080819081908ULL,
+    0x082b0808192b0819ULL, 0x082b08082b080808ULL, 0x082b08082b08082bULL, 0x082b0819082b2b19ULL,
+    0x082b081919082b08ULL, 0x082b082b08080808ULL, 0x082b082b0808082bULL, 0x082b190808080819ULL,
+    0x082b190808081908ULL, 0x082b190808190808ULL, 0x082b190819080808ULL, 0x082b19081919192bULL,
+    0x082b191908080808ULL, 0x082b191919080819ULL, 0x082b1919192b1908ULL, 0x082b192b2b190808ULL,
+    0x082b2b0808082b08ULL, 0x082b2b08082b0808ULL, 0x082b2b082b191908ULL, 0x082b2b2b19081908ULL,
+    0x1908080808080819ULL, 0x1908080808081908ULL, 0x1908080808190808ULL, 0x1908080808192b08ULL,
+    0x19080808082b0819ULL, 0x19080808082b1908ULL, 0x1908080819080808ULL, 0x1908080819082b08ULL,
+    0x190808081919192bULL, 0x19080808192b0808ULL, 0x190808082b080819ULL, 0x190808082b081908ULL,
+    0x190808082b190808ULL, 0x1908081908080808ULL, 0x19080819082b0808ULL, 0x19080819192b0819ULL,
+    0x190808192b080808ULL, 0x190808192b081919ULL, 0x1908082b08080819ULL, 0x1908082b08190808ULL,
+    0x1908082b19082b08ULL, 0x1908082b1919192bULL, 0x1908082b192b2b08ULL, 0x1908190808080808ULL,
+    0x1908190808082b08ULL, 0x19081908082b0808ULL, 0x190819082b080808ULL, 0x190819082b192b19ULL,
+    0x190819190819082bULL, 0x19081919082b1908ULL, 0x1908192b08080808ULL, 0x19082b0808080819ULL,
+    0x19082b0808081908ULL, 0x19082b0808190808ULL, 0x19082b0819080808ULL, 0x19082b0819081919ULL,
+    0x19082b1908080808ULL, 0x19082b1919192b08ULL, 0x19082b19192b0819ULL, 0x19082b192b08082bULL,
+    0x19082b2b19081919ULL, 0x19082b2b2b190808ULL, 0x1919080808080808ULL, 0x1919080808082b08ULL,
+    0x1919080808190819ULL, 0x1919080808192b19ULL, 0x19190808082b0808ULL, 0x191908082b080808ULL,
+    0x191908082b082b08ULL, 0x1919081908081908ULL, 0x191908191908082bULL, 0x191908192b2b1908ULL,
+    0x1919082b2b190819ULL, 0x191919082b190808ULL, 0x191919082b19082bULL, 0x1919191908082b2bULL,
+    0x1919192b08080819ULL, 0x1919192b19191908ULL, 0x19192b0808080808ULL, 0x19192b0808190819ULL,
+    0x19192b0808192b19ULL, 0x19192b08192b1908ULL, 0x19192b1919080808ULL, 0x19192b2b08082b08ULL,
+    0x192b080808081908ULL, 0x192b080808190808ULL, 0x192b080819080808ULL, 0x192b0808192b2b08ULL,
+    0x192b081908080808ULL, 0x192b081919191919ULL, 0x192b082b08192b08ULL, 0x192b082b192b0808ULL,
+    0x192b190808080808ULL, 0x192b190808081919ULL, 0x192b191908190808ULL, 0x192b19190819082bULL,
+    0x192b19192b081908ULL, 0x192b2b081908082bULL, 0x2b08080808080808ULL, 0x2b0808080808082bULL,
+    0x2b08080808082b2bULL, 0x2b08080819080819ULL, 0x2b0808082b08082bULL, 0x2b08081908081908ULL,
+    0x2b08081908192b08ULL, 0x2b08081919080808ULL, 0x2b08082b08190819ULL, 0x2b08190808080819ULL,
+    0x2b08190808081908ULL, 0x2b08190808190808ULL, 0x2b08190808191919ULL, 0x2b08190819080808ULL,
+    0x2b081908192b0808ULL, 0x2b08191908080808ULL, 0x2b0819191908192bULL, 0x2b0819192b191908ULL,
+    0x2b08192b08082b19ULL, 0x2b08192b19080808ULL, 0x2b08192b192b0808ULL, 0x2b082b080808082bULL,
+    0x2b082b1908081908ULL, 0x2b082b2b08190819ULL, 0x2b19080808081908ULL, 0x2b19080808190808ULL,
+    0x2b190808082b1908ULL, 0x2b19080819080808ULL, 0x2b1908082b2b0819ULL, 0x2b1908190819192bULL,
+    0x2b1908192b080808ULL, 0x2b19082b19081919ULL, 0x2b19190808080808ULL, 0x2b191908082b082bULL,
+    0x2b19190819081908ULL, 0x2b19191919190819ULL, 0x2b192b082b080819ULL, 0x2b192b19082b0808ULL,
+    0x2b2b08080808082bULL, 0x2b2b080819190808ULL, 0x2b2b08082b081919ULL, 0x2b2b081908082b19ULL,
+    0x2b2b082b08080808ULL, 0x2b2b190808192b08ULL, 0x2b2b2b0819190808ULL, 0x2b2b2b1908081908ULL,
+};
+
+// ksigns_iq2xs[128]: 7-bit sign code -> 8 sign bits.
+alignas(64) static constexpr uint8_t kIq2xsSigns[128] = {
+    0,   129, 130, 3,   132, 5,   6,   135, 136, 9,   10,  139, 12,  141, 142, 15,
+    144, 17,  18,  147, 20,  149, 150, 23,  24,  153, 154, 27,  156, 29,  30,  159,
+    160, 33,  34,  163, 36,  165, 166, 39,  40,  169, 170, 43,  172, 45,  46,  175,
+    48,  177, 178, 51,  180, 53,  54,  183, 184, 57,  58,  187, 60,  189, 190, 63,
+    192, 65,  66,  195, 68,  197, 198, 71,  72,  201, 202, 75,  204, 77,  78,  207,
+    80,  209, 210, 83,  212, 85,  86,  215, 216, 89,  90,  219, 92,  221, 222, 95,
+    96,  225, 226, 99,  228, 101, 102, 231, 232, 105, 106, 235, 108, 237, 238, 111,
+    240, 113, 114, 243, 116, 245, 246, 119, 120, 249, 250, 123, 252, 125, 126, 255,
+};
+
+// Grid byte {8, 25, 43} -> index into a per-row 3-entry bf16 value table.  The
+// bytes always come out of kIq2xxsGrid, whose alphabet is exactly {8, 25, 43};
+// the other entries are unreachable but keep the lookup total.
+//
+// P1b1 also uses `grid_byte & 3`, which is {0, 1, 3} for {8, 25, 43}: distinct,
+// needs no table at all, and fits the 8-slots-per-row layout of the vectorised
+// value table (slot = code*2 + sign, 4 rows per 32-entry vpermw table).
+struct Iq2GridByteLut {
+  uint8_t idx[256];
+  constexpr Iq2GridByteLut() : idx{} {
+    for (int i = 0; i < 256; ++i) idx[i] = 0;  // 8
+    idx[25] = 1;
+    idx[43] = 2;
+  }
+};
+alignas(64) static constexpr Iq2GridByteLut kIq2GridByteLut{};
+
+// ===========================================================================
+// IQ3_XXS tables (extracted verbatim from third_party/llama.cpp/ggml-common.h,
+// cross-checked byte-for-byte against the gguf-py reference).
+// ===========================================================================
+// iq3xxs_grid[256]: 4 packed grid bytes per entry, byte j = value j (LE).
+// Alphabet: {4, 12, 20, 28, 36, 44, 52, 62} = 4 + 8*code with code = byte >> 3
+// in 0..7 (62 = 4 + 8*7.25 but 62>>3 == 7, so the 3-bit code is still exact).
+alignas(64) static constexpr uint32_t kIq3xxsGrid[256] = {
+    0x04040404u, 0x04040414u, 0x04040424u, 0x04040c0cu, 0x04040c1cu, 0x04040c3eu, 0x04041404u, 0x04041414u,
+    0x04041c0cu, 0x04042414u, 0x04043e1cu, 0x04043e2cu, 0x040c040cu, 0x040c041cu, 0x040c0c04u, 0x040c0c14u,
+    0x040c140cu, 0x040c142cu, 0x040c1c04u, 0x040c1c14u, 0x040c240cu, 0x040c2c24u, 0x040c3e04u, 0x04140404u,
+    0x04140414u, 0x04140424u, 0x04140c0cu, 0x04141404u, 0x04141414u, 0x04141c0cu, 0x04141c1cu, 0x04141c3eu,
+    0x04142c0cu, 0x04142c3eu, 0x04143e2cu, 0x041c040cu, 0x041c043eu, 0x041c0c04u, 0x041c0c14u, 0x041c142cu,
+    0x041c3e04u, 0x04240c1cu, 0x04241c3eu, 0x04242424u, 0x04242c3eu, 0x04243e1cu, 0x04243e2cu, 0x042c040cu,
+    0x042c043eu, 0x042c1c14u, 0x042c2c14u, 0x04341c2cu, 0x04343424u, 0x043e0c04u, 0x043e0c24u, 0x043e0c34u,
+    0x043e241cu, 0x043e340cu, 0x0c04040cu, 0x0c04041cu, 0x0c040c04u, 0x0c040c14u, 0x0c04140cu, 0x0c04141cu,
+    0x0c041c04u, 0x0c041c14u, 0x0c041c24u, 0x0c04243eu, 0x0c042c04u, 0x0c0c0404u, 0x0c0c0414u, 0x0c0c0c0cu,
+    0x0c0c1404u, 0x0c0c1414u, 0x0c14040cu, 0x0c14041cu, 0x0c140c04u, 0x0c140c14u, 0x0c14140cu, 0x0c141c04u,
+    0x0c143e14u, 0x0c1c0404u, 0x0c1c0414u, 0x0c1c1404u, 0x0c1c1c0cu, 0x0c1c2434u, 0x0c1c3434u, 0x0c24040cu,
+    0x0c24042cu, 0x0c242c04u, 0x0c2c1404u, 0x0c2c1424u, 0x0c2c2434u, 0x0c2c3e0cu, 0x0c34042cu, 0x0c3e1414u,
+    0x0c3e2404u, 0x14040404u, 0x14040414u, 0x14040c0cu, 0x14040c1cu, 0x14041404u, 0x14041414u, 0x14041434u,
+    0x14041c0cu, 0x14042414u, 0x140c040cu, 0x140c041cu, 0x140c042cu, 0x140c0c04u, 0x140c0c14u, 0x140c140cu,
+    0x140c1c04u, 0x140c341cu, 0x140c343eu, 0x140c3e04u, 0x14140404u, 0x14140414u, 0x14140c0cu, 0x14140c3eu,
+    0x14141404u, 0x14141414u, 0x14141c3eu, 0x14142404u, 0x14142c2cu, 0x141c040cu, 0x141c0c04u, 0x141c0c24u,
+    0x141c3e04u, 0x141c3e24u, 0x14241c2cu, 0x14242c1cu, 0x142c041cu, 0x142c143eu, 0x142c240cu, 0x142c3e24u,
+    0x143e040cu, 0x143e041cu, 0x143e0c34u, 0x143e242cu, 0x1c04040cu, 0x1c040c04u, 0x1c040c14u, 0x1c04140cu,
+    0x1c04141cu, 0x1c042c04u, 0x1c04342cu, 0x1c043e14u, 0x1c0c0404u, 0x1c0c0414u, 0x1c0c1404u, 0x1c0c1c0cu,
+    0x1c0c2424u, 0x1c0c2434u, 0x1c14040cu, 0x1c14041cu, 0x1c140c04u, 0x1c14142cu, 0x1c142c14u, 0x1c143e14u,
+    0x1c1c0c0cu, 0x1c1c1c1cu, 0x1c241c04u, 0x1c24243eu, 0x1c243e14u, 0x1c2c0404u, 0x1c2c0434u, 0x1c2c1414u,
+    0x1c2c2c2cu, 0x1c340c24u, 0x1c341c34u, 0x1c34341cu, 0x1c3e1c1cu, 0x1c3e3404u, 0x24040424u, 0x24040c3eu,
+    0x24041c2cu, 0x24041c3eu, 0x24042c1cu, 0x24042c3eu, 0x240c3e24u, 0x24141404u, 0x24141c3eu, 0x24142404u,
+    0x24143404u, 0x24143434u, 0x241c043eu, 0x241c242cu, 0x24240424u, 0x24242c0cu, 0x24243424u, 0x242c142cu,
+    0x242c241cu, 0x242c3e04u, 0x243e042cu, 0x243e0c04u, 0x243e0c14u, 0x243e1c04u, 0x2c040c14u, 0x2c04240cu,
+    0x2c043e04u, 0x2c0c0404u, 0x2c0c0434u, 0x2c0c1434u, 0x2c0c2c2cu, 0x2c140c24u, 0x2c141c14u, 0x2c143e14u,
+    0x2c1c0414u, 0x2c1c2c1cu, 0x2c240c04u, 0x2c24141cu, 0x2c24143eu, 0x2c243e14u, 0x2c2c0414u, 0x2c2c1c0cu,
+    0x2c342c04u, 0x2c3e1424u, 0x2c3e2414u, 0x34041424u, 0x34042424u, 0x34042434u, 0x34043424u, 0x340c140cu,
+    0x340c340cu, 0x34140c3eu, 0x34143424u, 0x341c1c04u, 0x341c1c34u, 0x34242424u, 0x342c042cu, 0x342c2c14u,
+    0x34341c1cu, 0x343e041cu, 0x343e140cu, 0x3e04041cu, 0x3e04042cu, 0x3e04043eu, 0x3e040c04u, 0x3e041c14u,
+    0x3e042c14u, 0x3e0c1434u, 0x3e0c2404u, 0x3e140c14u, 0x3e14242cu, 0x3e142c14u, 0x3e1c0404u, 0x3e1c0c2cu,
+    0x3e1c1c1cu, 0x3e1c3404u, 0x3e24140cu, 0x3e24240cu, 0x3e2c0404u, 0x3e2c0414u, 0x3e2c1424u, 0x3e341c04u,
+};
+
+// iq3xxs_grid alphabet as float (`byte >> 3` is the index).
+alignas(64) static constexpr float kIq3Mag[8] = {4.0f, 12.0f, 20.0f, 28.0f, 36.0f, 44.0f, 52.0f, 62.0f};
+
+// ===========================================================================
+// Vectorised IQ3_XXS decode constants (AVX512-VBMI, see decode_group_fast).
+// ===========================================================================
+// A 4-row "unit" (4 rows x the 8 values of one l) produces exactly the 32 bf16
+// lanes of one vpermi2w.  Its value table has 16 slots per row,
+//   slot = 2*code + sign,   table entry = 16*row + slot,
+// so 64 entries = the two sources of VPERMI2W: kIq3TblLo holds entries 0..31
+// (rows 0,1) and kIq3TblHi entries 32..63 (rows 2,3).  The same index also
+// selects the +mag (even slot) or the -mag (odd slot), so sign application is
+// free inside the permute.
+alignas(64) static constexpr uint16_t kIq3TblLo[32] = {
+    0, 32, 1, 33, 2, 34, 3, 35, 4, 36, 5, 37, 6, 38, 7, 39,
+    8, 40, 9, 41, 10, 42, 11, 43, 12, 44, 13, 45, 14, 46, 15, 47,
+};
+alignas(64) static constexpr uint16_t kIq3TblHi[32] = {
+    16, 48, 17, 49, 18, 50, 19, 51, 20, 52, 21, 53, 22, 54, 23, 55,
+    24, 56, 25, 57, 26, 58, 27, 59, 28, 60, 29, 61, 30, 62, 31, 63,
+};
+// The 8 grid magnitudes of one row, twice: lane 8*m + c picks magnitude c of
+// row m, so one float zmm holds two rows of magnitudes.
+alignas(64) static constexpr float kIq3Mag32[16] = {
+    4.0f, 12.0f, 20.0f, 28.0f, 36.0f, 44.0f, 52.0f, 62.0f,
+    4.0f, 12.0f, 20.0f, 28.0f, 36.0f, 44.0f, 52.0f, 62.0f,
+};
+// vpermps index expanding per-row scales into 32 lanes, 8 magnitudes per row:
+// lane 8*m + c <- base[row 4*jg + m].  F0 takes rows 4jg, 4jg+1; F1 adds 2.
+alignas(64) static constexpr int32_t kIq3RowLane[16] = {0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1};
+// Per-lane row bias of the table slot: lane 8*p + 2*m + t -> 16*m.
+alignas(64) static constexpr uint8_t kIq3RowBias[32] = {
+    0, 0, 16, 16, 32, 32, 48, 48, 0, 0, 16, 16, 32, 32, 48, 48,
+    0, 0, 16, 16, 32, 32, 48, 48, 0, 0, 16, 16, 32, 32, 48, 48,
+};
+// vpermb index that pulls the 16 aux dwords (4 scale/sign bytes per row, rows
+// 12 B apart) out of the packed group: rows 0..9 live in the first two 64 B
+// halves, rows 10..15 in the third, so two permutes cover all 16.
+alignas(64) static constexpr uint8_t kIq3AuxIdxLo[64] = {
+    8,   9,   10,  11,  20,  21,  22,  23,  32,  33,  34,  35,  44,  45,  46,  47,
+    56,  57,  58,  59,  68,  69,  70,  71,  80,  81,  82,  83,  92,  93,  94,  95,
+    104, 105, 106, 107, 116, 117, 118, 119, 0,   0,   0,   0,   0,   0,   0,   0,
+    0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,
+};
+// Bytes 0..39 pass the first permute through; bytes 40..63 take the six aux
+// dwords of rows 10..15 out of the third 64 B half (z2[0], z2[12], ...).
+alignas(64) static constexpr uint8_t kIq3AuxIdxHi[64] = {
+    0,  1,  2,  3,  4,  5,  6,  7,  8,  9,  10, 11, 12, 13, 14, 15,
+    16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31,
+    32, 33, 34, 35, 36, 37, 38, 39, 64, 65, 66, 67, 76, 77, 78, 79,
+    88, 89, 90, 91, 100, 101, 102, 103, 112, 113, 114, 115, 124, 125, 126, 127,
+};
+
+// ===========================================================================
+// Vectorised IQ2_XXS decode constants (AVX512-VBMI, see decode_group_fast).
+// ===========================================================================
+// A 4-row "unit" is 4 rows x 8 grid bytes, transposed to the VNNI pair order
+//   byte 8*p + 2*m + t  <-  grid byte (8*m + 2*p + t)
+// i.e. dword 4*p + m holds the k pair (k = 8*l + 2*p, 8*l + 2*p + 1) of row m.
+// The same index doubles as the vpmultishiftqb control that pulls sign bit
+// (2*p + t) of row m out of the 4-byte sign group of the unit (row m sits at
+// byte m, so bit 8*m + 2*p + t).
+alignas(64) static constexpr uint8_t kIq2PairIdx[32] = {
+    0, 1, 8, 9, 16, 17, 24, 25,       // p = 0
+    2, 3, 10, 11, 18, 19, 26, 27,     // p = 1
+    4, 5, 12, 13, 20, 21, 28, 29,     // p = 2
+    6, 7, 14, 15, 22, 23, 30, 31,     // p = 3
+};
+// Local-row bias of the per-unit value-table slot: slot = 8*m + 2*code + sign.
+alignas(64) static constexpr uint8_t kIq2LocalRow[32] = {
+    0, 0, 8, 8, 16, 16, 24, 24, 0, 0, 8, 8, 16, 16, 24, 24,
+    0, 0, 8, 8, 16, 16, 24, 24, 0, 0, 8, 8, 16, 16, 24, 24,
+};
+// vpermi2w index of the 32-entry (4 rows x 8 slots) value table: lane 8*m + s
+// picks the +mag from the first source (even s) or the -mag from the second.
+alignas(64) static constexpr uint16_t kIq2TblIdx[32] = {
+    0, 32, 0, 32, 0, 32, 0, 32, 1, 33, 1, 33, 1, 33, 1, 33,
+    2, 34, 2, 34, 2, 34, 2, 34, 3, 35, 3, 35, 3, 35, 3, 35,
+};
+// Sign-group broadcast index of row group jg: 4 bytes -> every qword.
+alignas(64) static constexpr uint8_t kIq2SbIdx[4][32] = {
+    {0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3},
+    {4, 5, 6, 7, 4, 5, 6, 7, 4, 5, 6, 7, 4, 5, 6, 7, 4, 5, 6, 7, 4, 5, 6, 7, 4, 5, 6, 7, 4, 5, 6, 7},
+    {8, 9, 10, 11, 8, 9, 10, 11, 8, 9, 10, 11, 8, 9, 10, 11, 8, 9, 10, 11, 8, 9, 10, 11, 8, 9, 10, 11, 8, 9, 10, 11},
+    {12, 13, 14, 15, 12, 13, 14, 15, 12, 13, 14, 15, 12, 13, 14, 15, 12, 13, 14, 15, 12, 13, 14, 15, 12, 13, 14, 15,
+     12, 13, 14, 15},
+};
+// vpermi2b index that pulls the 16 aux dwords (16 rows x 4 B) out of the 128 B
+// packed group.
+alignas(64) static constexpr uint8_t kIq2AuxIdx[64] = {
+    4,  5,  6,  7,  12, 13, 14, 15, 20, 21, 22, 23, 28, 29, 30, 31, 36, 37, 38, 39, 44, 45,
+    46, 47, 52, 53, 54, 55, 60, 61, 62, 63, 68, 69, 70, 71, 76, 77, 78, 79, 84, 85, 86, 87,
+    92, 93, 94, 95, 100, 101, 102, 103, 108, 109, 110, 111, 116, 117, 118, 119, 124, 125, 126, 127,
+};
+
+// ===========================================================================
+// P1b2b grid tables (IQ2_XS / IQ2_S / IQ3_S)
+// ===========================================================================
+// The three extra GGUF grids the remaining decoders need.  Alphabets (verified
+// programmatically against the tables below):
+//   iq2xs_grid : 512 x 8 B, bytes in {8, 25, 43}      == iq2xxs_grid's alphabet
+//   iq2s_grid  : 1024 x 8 B, bytes in {8, 25, 43}
+//   iq3s_grid  : 512 x 4 B, bytes in {1, 3, ..., 15}  == 2*(byte >> 1) + 1
+
+// iq2xs_grid[512]: extracted verbatim from ggml-common.h (GGML_COMMON_IMPL).
+// index = group word & 511 (9 bits).
+alignas(64) static constexpr uint64_t kIq2xsGrid[512] = {
+    0x0808080808080808ULL, 0x080808080808082bULL, 0x0808080808081919ULL, 0x0808080808082b08ULL,
+    0x0808080808082b2bULL, 0x0808080808190819ULL, 0x0808080808191908ULL, 0x080808080819192bULL,
+    0x0808080808192b19ULL, 0x08080808082b0808ULL, 0x08080808082b082bULL, 0x08080808082b1919ULL,
+    0x08080808082b2b08ULL, 0x0808080819080819ULL, 0x0808080819081908ULL, 0x080808081908192bULL,
+    0x0808080819082b19ULL, 0x0808080819190808ULL, 0x080808081919082bULL, 0x0808080819191919ULL,
+    0x0808080819192b08ULL, 0x08080808192b0819ULL, 0x08080808192b1908ULL, 0x080808082b080808ULL,
+    0x080808082b08082bULL, 0x080808082b081919ULL, 0x080808082b082b08ULL, 0x080808082b190819ULL,
+    0x080808082b191908ULL, 0x080808082b192b19ULL, 0x080808082b2b0808ULL, 0x0808081908080819ULL,
+    0x0808081908081908ULL, 0x080808190808192bULL, 0x0808081908082b19ULL, 0x0808081908190808ULL,
+    0x080808190819082bULL, 0x0808081908191919ULL, 0x0808081908192b08ULL, 0x0808081908192b2bULL,
+    0x08080819082b0819ULL, 0x08080819082b1908ULL, 0x0808081919080808ULL, 0x080808191908082bULL,
+    0x0808081919081919ULL, 0x0808081919082b08ULL, 0x0808081919190819ULL, 0x0808081919191908ULL,
+    0x08080819192b0808ULL, 0x08080819192b2b08ULL, 0x080808192b080819ULL, 0x080808192b081908ULL,
+    0x080808192b190808ULL, 0x0808082b08080808ULL, 0x0808082b0808082bULL, 0x0808082b08081919ULL,
+    0x0808082b08082b08ULL, 0x0808082b08190819ULL, 0x0808082b08191908ULL, 0x0808082b082b0808ULL,
+    0x0808082b19080819ULL, 0x0808082b19081908ULL, 0x0808082b19190808ULL, 0x0808082b19191919ULL,
+    0x0808082b2b080808ULL, 0x0808082b2b082b2bULL, 0x0808190808080819ULL, 0x0808190808081908ULL,
+    0x080819080808192bULL, 0x0808190808082b19ULL, 0x0808190808190808ULL, 0x080819080819082bULL,
+    0x0808190808191919ULL, 0x0808190808192b08ULL, 0x08081908082b0819ULL, 0x08081908082b1908ULL,
+    0x0808190819080808ULL, 0x080819081908082bULL, 0x0808190819081919ULL, 0x0808190819082b08ULL,
+    0x0808190819190819ULL, 0x0808190819191908ULL, 0x080819081919192bULL, 0x08081908192b0808ULL,
+    0x080819082b080819ULL, 0x080819082b081908ULL, 0x080819082b190808ULL, 0x0808191908080808ULL,
+    0x080819190808082bULL, 0x0808191908081919ULL, 0x0808191908082b08ULL, 0x0808191908190819ULL,
+    0x0808191908191908ULL, 0x08081919082b0808ULL, 0x0808191919080819ULL, 0x0808191919081908ULL,
+    0x0808191919190808ULL, 0x08081919192b0819ULL, 0x080819192b080808ULL, 0x0808192b08080819ULL,
+    0x0808192b08081908ULL, 0x0808192b08190808ULL, 0x0808192b082b192bULL, 0x0808192b19080808ULL,
+    0x0808192b1908082bULL, 0x0808192b2b081908ULL, 0x08082b0808080808ULL, 0x08082b080808082bULL,
+    0x08082b0808081919ULL, 0x08082b0808082b08ULL, 0x08082b0808082b2bULL, 0x08082b0808190819ULL,
+    0x08082b0808191908ULL, 0x08082b08082b0808ULL, 0x08082b08082b1919ULL, 0x08082b0819080819ULL,
+    0x08082b0819081908ULL, 0x08082b0819190808ULL, 0x08082b0819192b08ULL, 0x08082b082b080808ULL,
+    0x08082b082b2b0808ULL, 0x08082b082b2b2b2bULL, 0x08082b1908080819ULL, 0x08082b1908081908ULL,
+    0x08082b1908190808ULL, 0x08082b1919080808ULL, 0x08082b192b080819ULL, 0x08082b192b082b19ULL,
+    0x08082b2b08080808ULL, 0x08082b2b082b0808ULL, 0x08082b2b082b2b08ULL, 0x08082b2b2b19192bULL,
+    0x08082b2b2b2b0808ULL, 0x0819080808080819ULL, 0x0819080808081908ULL, 0x081908080808192bULL,
+    0x0819080808082b19ULL, 0x0819080808190808ULL, 0x081908080819082bULL, 0x0819080808191919ULL,
+    0x0819080808192b08ULL, 0x08190808082b0819ULL, 0x08190808082b1908ULL, 0x0819080819080808ULL,
+    0x081908081908082bULL, 0x0819080819081919ULL, 0x0819080819082b08ULL, 0x0819080819190819ULL,
+    0x0819080819191908ULL, 0x08190808192b0808ULL, 0x08190808192b2b2bULL, 0x081908082b080819ULL,
+    0x081908082b081908ULL, 0x081908082b190808ULL, 0x0819081908080808ULL, 0x081908190808082bULL,
+    0x0819081908081919ULL, 0x0819081908082b08ULL, 0x0819081908190819ULL, 0x0819081908191908ULL,
+    0x08190819082b0808ULL, 0x0819081919080819ULL, 0x0819081919081908ULL, 0x0819081919190808ULL,
+    0x081908192b080808ULL, 0x081908192b191908ULL, 0x081908192b19192bULL, 0x0819082b08080819ULL,
+    0x0819082b08081908ULL, 0x0819082b0808192bULL, 0x0819082b08190808ULL, 0x0819082b19080808ULL,
+    0x0819082b192b0808ULL, 0x0819190808080808ULL, 0x081919080808082bULL, 0x0819190808081919ULL,
+    0x0819190808082b08ULL, 0x0819190808190819ULL, 0x0819190808191908ULL, 0x08191908082b0808ULL,
+    0x0819190819080819ULL, 0x0819190819081908ULL, 0x0819190819082b19ULL, 0x0819190819190808ULL,
+    0x08191908192b1908ULL, 0x081919082b080808ULL, 0x0819191908080819ULL, 0x0819191908081908ULL,
+    0x0819191908190808ULL, 0x0819191919080808ULL, 0x0819192b08080808ULL, 0x0819192b08191908ULL,
+    0x0819192b19082b19ULL, 0x08192b0808080819ULL, 0x08192b0808081908ULL, 0x08192b0808190808ULL,
+    0x08192b080819082bULL, 0x08192b0819080808ULL, 0x08192b0819191908ULL, 0x08192b082b08192bULL,
+    0x08192b1908080808ULL, 0x08192b1908081919ULL, 0x08192b19192b192bULL, 0x08192b2b19190819ULL,
+    0x08192b2b2b2b2b19ULL, 0x082b080808080808ULL, 0x082b08080808082bULL, 0x082b080808081919ULL,
+    0x082b080808082b08ULL, 0x082b080808082b2bULL, 0x082b080808190819ULL, 0x082b080808191908ULL,
+    0x082b0808082b0808ULL, 0x082b080819080819ULL, 0x082b080819081908ULL, 0x082b080819190808ULL,
+    0x082b08082b080808ULL, 0x082b08082b2b0808ULL, 0x082b081908080819ULL, 0x082b081908081908ULL,
+    0x082b081908190808ULL, 0x082b081919080808ULL, 0x082b081919082b08ULL, 0x082b0819192b1919ULL,
+    0x082b082b08080808ULL, 0x082b082b082b082bULL, 0x082b082b2b080808ULL, 0x082b082b2b2b2b08ULL,
+    0x082b190808080819ULL, 0x082b190808081908ULL, 0x082b190808190808ULL, 0x082b1908082b2b19ULL,
+    0x082b190819080808ULL, 0x082b191908080808ULL, 0x082b191919080819ULL, 0x082b19191919082bULL,
+    0x082b19192b192b19ULL, 0x082b192b08080819ULL, 0x082b192b08192b2bULL, 0x082b192b2b2b192bULL,
+    0x082b2b0808080808ULL, 0x082b2b0808082b08ULL, 0x082b2b0808082b2bULL, 0x082b2b08082b0808ULL,
+    0x082b2b0819191919ULL, 0x082b2b082b082b08ULL, 0x082b2b082b2b082bULL, 0x082b2b19192b2b08ULL,
+    0x082b2b192b190808ULL, 0x082b2b2b08082b08ULL, 0x082b2b2b082b0808ULL, 0x082b2b2b2b08082bULL,
+    0x082b2b2b2b082b08ULL, 0x082b2b2b2b082b2bULL, 0x1908080808080819ULL, 0x1908080808081908ULL,
+    0x190808080808192bULL, 0x1908080808082b19ULL, 0x1908080808190808ULL, 0x190808080819082bULL,
+    0x1908080808191919ULL, 0x1908080808192b08ULL, 0x19080808082b0819ULL, 0x19080808082b1908ULL,
+    0x1908080819080808ULL, 0x190808081908082bULL, 0x1908080819081919ULL, 0x1908080819082b08ULL,
+    0x1908080819082b2bULL, 0x1908080819190819ULL, 0x1908080819191908ULL, 0x19080808192b0808ULL,
+    0x19080808192b1919ULL, 0x190808082b080819ULL, 0x190808082b081908ULL, 0x190808082b190808ULL,
+    0x1908081908080808ULL, 0x190808190808082bULL, 0x1908081908081919ULL, 0x1908081908082b08ULL,
+    0x1908081908190819ULL, 0x1908081908191908ULL, 0x19080819082b0808ULL, 0x1908081919080819ULL,
+    0x1908081919081908ULL, 0x1908081919190808ULL, 0x190808192b080808ULL, 0x190808192b081919ULL,
+    0x190808192b2b082bULL, 0x1908082b08080819ULL, 0x1908082b08081908ULL, 0x1908082b08190808ULL,
+    0x1908082b0819082bULL, 0x1908082b082b2b19ULL, 0x1908082b19080808ULL, 0x1908190808080808ULL,
+    0x190819080808082bULL, 0x1908190808081919ULL, 0x1908190808082b08ULL, 0x1908190808190819ULL,
+    0x1908190808191908ULL, 0x1908190808192b19ULL, 0x19081908082b0808ULL, 0x1908190819080819ULL,
+    0x1908190819081908ULL, 0x1908190819190808ULL, 0x190819082b080808ULL, 0x190819082b191908ULL,
+    0x1908191908080819ULL, 0x1908191908081908ULL, 0x1908191908190808ULL, 0x19081919082b1908ULL,
+    0x1908191919080808ULL, 0x190819192b192b2bULL, 0x1908192b08080808ULL, 0x1908192b08082b2bULL,
+    0x1908192b19081908ULL, 0x1908192b19190808ULL, 0x19082b0808080819ULL, 0x19082b0808081908ULL,
+    0x19082b0808190808ULL, 0x19082b0819080808ULL, 0x19082b0819081919ULL, 0x19082b0819191908ULL,
+    0x19082b08192b082bULL, 0x19082b1908080808ULL, 0x19082b1908190819ULL, 0x19082b1919081908ULL,
+    0x19082b1919190808ULL, 0x19082b19192b2b19ULL, 0x19082b2b08081908ULL, 0x1919080808080808ULL,
+    0x191908080808082bULL, 0x1919080808081919ULL, 0x1919080808082b08ULL, 0x1919080808190819ULL,
+    0x1919080808191908ULL, 0x19190808082b0808ULL, 0x19190808082b2b08ULL, 0x1919080819080819ULL,
+    0x1919080819081908ULL, 0x1919080819190808ULL, 0x191908082b080808ULL, 0x1919081908080819ULL,
+    0x1919081908081908ULL, 0x1919081908190808ULL, 0x1919081908191919ULL, 0x1919081919080808ULL,
+    0x191908191908082bULL, 0x1919082b08080808ULL, 0x1919082b19081908ULL, 0x1919082b2b2b2b2bULL,
+    0x1919190808080819ULL, 0x1919190808081908ULL, 0x1919190808190808ULL, 0x19191908082b0819ULL,
+    0x1919190819080808ULL, 0x19191908192b0808ULL, 0x191919082b080819ULL, 0x191919082b2b0819ULL,
+    0x1919191908080808ULL, 0x1919191908082b08ULL, 0x191919192b080808ULL, 0x191919192b082b08ULL,
+    0x1919192b082b0819ULL, 0x1919192b192b2b08ULL, 0x1919192b2b2b0819ULL, 0x19192b0808080808ULL,
+    0x19192b0808191908ULL, 0x19192b0819080819ULL, 0x19192b0819190808ULL, 0x19192b082b192b19ULL,
+    0x19192b1908192b2bULL, 0x19192b1919080808ULL, 0x19192b191908082bULL, 0x19192b2b2b081919ULL,
+    0x192b080808080819ULL, 0x192b080808081908ULL, 0x192b080808190808ULL, 0x192b080819080808ULL,
+    0x192b080819191908ULL, 0x192b0808192b082bULL, 0x192b08082b08192bULL, 0x192b08082b2b2b19ULL,
+    0x192b081908080808ULL, 0x192b082b082b1908ULL, 0x192b082b19082b2bULL, 0x192b082b2b19082bULL,
+    0x192b190808080808ULL, 0x192b19080819192bULL, 0x192b191908190808ULL, 0x192b191919080808ULL,
+    0x192b191919081919ULL, 0x192b19192b2b1908ULL, 0x192b2b0808080819ULL, 0x192b2b08192b2b2bULL,
+    0x192b2b19082b1919ULL, 0x192b2b2b0808192bULL, 0x192b2b2b19191908ULL, 0x192b2b2b192b082bULL,
+    0x2b08080808080808ULL, 0x2b0808080808082bULL, 0x2b08080808081919ULL, 0x2b08080808082b08ULL,
+    0x2b08080808190819ULL, 0x2b08080808191908ULL, 0x2b080808082b0808ULL, 0x2b080808082b2b2bULL,
+    0x2b08080819080819ULL, 0x2b08080819081908ULL, 0x2b08080819190808ULL, 0x2b0808082b080808ULL,
+    0x2b0808082b08082bULL, 0x2b0808082b2b2b08ULL, 0x2b0808082b2b2b2bULL, 0x2b08081908080819ULL,
+    0x2b08081908081908ULL, 0x2b0808190808192bULL, 0x2b08081908190808ULL, 0x2b08081919080808ULL,
+    0x2b08081919190819ULL, 0x2b08081919192b19ULL, 0x2b08082b08080808ULL, 0x2b08082b082b0808ULL,
+    0x2b08082b2b080808ULL, 0x2b08082b2b08082bULL, 0x2b08082b2b2b0808ULL, 0x2b08082b2b2b2b08ULL,
+    0x2b08190808080819ULL, 0x2b08190808081908ULL, 0x2b08190808190808ULL, 0x2b0819080819082bULL,
+    0x2b08190808191919ULL, 0x2b08190819080808ULL, 0x2b081908192b0808ULL, 0x2b0819082b082b19ULL,
+    0x2b08191908080808ULL, 0x2b08191919081908ULL, 0x2b0819192b2b1919ULL, 0x2b08192b08192b08ULL,
+    0x2b08192b192b2b2bULL, 0x2b082b0808080808ULL, 0x2b082b0808082b08ULL, 0x2b082b08082b1919ULL,
+    0x2b082b0819192b2bULL, 0x2b082b082b080808ULL, 0x2b082b082b08082bULL, 0x2b082b082b2b2b08ULL,
+    0x2b082b190808192bULL, 0x2b082b2b082b082bULL, 0x2b082b2b2b080808ULL, 0x2b082b2b2b082b08ULL,
+    0x2b082b2b2b19192bULL, 0x2b082b2b2b2b2b08ULL, 0x2b19080808080819ULL, 0x2b19080808081908ULL,
+    0x2b19080808190808ULL, 0x2b19080819080808ULL, 0x2b1908081919192bULL, 0x2b1908082b081908ULL,
+    0x2b19081908080808ULL, 0x2b190819082b082bULL, 0x2b190819192b1908ULL, 0x2b19082b1919192bULL,
+    0x2b19082b2b082b19ULL, 0x2b19190808080808ULL, 0x2b19190808081919ULL, 0x2b19190819081908ULL,
+    0x2b19190819190808ULL, 0x2b19190819192b08ULL, 0x2b191919082b2b19ULL, 0x2b1919192b190808ULL,
+    0x2b1919192b19082bULL, 0x2b19192b19080819ULL, 0x2b192b0819190819ULL, 0x2b192b082b2b192bULL,
+    0x2b192b1919082b19ULL, 0x2b192b2b08191919ULL, 0x2b192b2b192b0808ULL, 0x2b2b080808080808ULL,
+    0x2b2b08080808082bULL, 0x2b2b080808082b08ULL, 0x2b2b080808082b2bULL, 0x2b2b0808082b0808ULL,
+    0x2b2b0808082b2b2bULL, 0x2b2b08082b2b0808ULL, 0x2b2b081919190819ULL, 0x2b2b081919192b19ULL,
+    0x2b2b08192b2b192bULL, 0x2b2b082b08080808ULL, 0x2b2b082b0808082bULL, 0x2b2b082b08082b08ULL,
+    0x2b2b082b082b2b2bULL, 0x2b2b082b2b080808ULL, 0x2b2b082b2b2b0808ULL, 0x2b2b190819080808ULL,
+    0x2b2b19082b191919ULL, 0x2b2b192b192b1919ULL, 0x2b2b192b2b192b08ULL, 0x2b2b2b0808082b2bULL,
+    0x2b2b2b08082b0808ULL, 0x2b2b2b08082b082bULL, 0x2b2b2b08082b2b08ULL, 0x2b2b2b082b2b0808ULL,
+    0x2b2b2b082b2b2b08ULL, 0x2b2b2b1908081908ULL, 0x2b2b2b192b081908ULL, 0x2b2b2b192b08192bULL,
+    0x2b2b2b2b082b2b08ULL, 0x2b2b2b2b082b2b2bULL, 0x2b2b2b2b2b190819ULL, 0x2b2b2b2b2b2b2b2bULL,
+};
+// iq2s_grid[1024]: extracted verbatim from ggml-common.h (GGML_COMMON_IMPL).
+// index = qs byte | ((qh >> 2l & 3) << 8) (10 bits).
+alignas(64) static constexpr uint64_t kIq2sGrid[1024] = {
+    0x0808080808080808ULL, 0x080808080808082bULL, 0x0808080808081919ULL, 0x0808080808082b08ULL,
+    0x0808080808082b2bULL, 0x0808080808190819ULL, 0x0808080808191908ULL, 0x080808080819192bULL,
+    0x0808080808192b19ULL, 0x08080808082b0808ULL, 0x08080808082b082bULL, 0x08080808082b1919ULL,
+    0x08080808082b2b08ULL, 0x0808080819080819ULL, 0x0808080819081908ULL, 0x080808081908192bULL,
+    0x0808080819082b19ULL, 0x0808080819190808ULL, 0x080808081919082bULL, 0x0808080819191919ULL,
+    0x0808080819192b08ULL, 0x08080808192b0819ULL, 0x08080808192b1908ULL, 0x08080808192b192bULL,
+    0x08080808192b2b19ULL, 0x080808082b080808ULL, 0x080808082b08082bULL, 0x080808082b081919ULL,
+    0x080808082b082b08ULL, 0x080808082b190819ULL, 0x080808082b191908ULL, 0x080808082b2b0808ULL,
+    0x080808082b2b1919ULL, 0x080808082b2b2b2bULL, 0x0808081908080819ULL, 0x0808081908081908ULL,
+    0x080808190808192bULL, 0x0808081908082b19ULL, 0x0808081908190808ULL, 0x080808190819082bULL,
+    0x0808081908191919ULL, 0x0808081908192b08ULL, 0x08080819082b0819ULL, 0x08080819082b1908ULL,
+    0x0808081919080808ULL, 0x080808191908082bULL, 0x0808081919081919ULL, 0x0808081919082b08ULL,
+    0x0808081919190819ULL, 0x0808081919191908ULL, 0x080808191919192bULL, 0x0808081919192b19ULL,
+    0x08080819192b0808ULL, 0x08080819192b1919ULL, 0x08080819192b2b08ULL, 0x080808192b080819ULL,
+    0x080808192b081908ULL, 0x080808192b190808ULL, 0x080808192b19082bULL, 0x080808192b191919ULL,
+    0x080808192b2b0819ULL, 0x080808192b2b1908ULL, 0x0808082b08080808ULL, 0x0808082b0808082bULL,
+    0x0808082b08081919ULL, 0x0808082b08082b08ULL, 0x0808082b08190819ULL, 0x0808082b08191908ULL,
+    0x0808082b082b0808ULL, 0x0808082b082b2b2bULL, 0x0808082b19080819ULL, 0x0808082b19081908ULL,
+    0x0808082b1908192bULL, 0x0808082b19082b19ULL, 0x0808082b19190808ULL, 0x0808082b19191919ULL,
+    0x0808082b2b080808ULL, 0x0808082b2b081919ULL, 0x0808082b2b082b2bULL, 0x0808082b2b191908ULL,
+    0x0808082b2b2b082bULL, 0x0808190808080819ULL, 0x0808190808081908ULL, 0x080819080808192bULL,
+    0x0808190808082b19ULL, 0x0808190808190808ULL, 0x080819080819082bULL, 0x0808190808191919ULL,
+    0x0808190808192b08ULL, 0x08081908082b0819ULL, 0x08081908082b1908ULL, 0x08081908082b192bULL,
+    0x08081908082b2b19ULL, 0x0808190819080808ULL, 0x080819081908082bULL, 0x0808190819081919ULL,
+    0x0808190819082b08ULL, 0x0808190819082b2bULL, 0x0808190819190819ULL, 0x0808190819191908ULL,
+    0x080819081919192bULL, 0x0808190819192b19ULL, 0x08081908192b0808ULL, 0x08081908192b082bULL,
+    0x08081908192b1919ULL, 0x080819082b080819ULL, 0x080819082b081908ULL, 0x080819082b08192bULL,
+    0x080819082b082b19ULL, 0x080819082b190808ULL, 0x080819082b191919ULL, 0x080819082b192b08ULL,
+    0x080819082b2b0819ULL, 0x080819082b2b1908ULL, 0x0808191908080808ULL, 0x080819190808082bULL,
+    0x0808191908081919ULL, 0x0808191908082b08ULL, 0x0808191908082b2bULL, 0x0808191908190819ULL,
+    0x0808191908191908ULL, 0x080819190819192bULL, 0x0808191908192b19ULL, 0x08081919082b0808ULL,
+    0x08081919082b1919ULL, 0x08081919082b2b08ULL, 0x0808191919080819ULL, 0x0808191919081908ULL,
+    0x080819191908192bULL, 0x0808191919082b19ULL, 0x0808191919190808ULL, 0x080819191919082bULL,
+    0x0808191919191919ULL, 0x0808191919192b08ULL, 0x08081919192b0819ULL, 0x08081919192b1908ULL,
+    0x080819192b080808ULL, 0x080819192b08082bULL, 0x080819192b081919ULL, 0x080819192b082b08ULL,
+    0x080819192b190819ULL, 0x080819192b191908ULL, 0x080819192b2b0808ULL, 0x0808192b08080819ULL,
+    0x0808192b08081908ULL, 0x0808192b0808192bULL, 0x0808192b08082b19ULL, 0x0808192b08190808ULL,
+    0x0808192b08191919ULL, 0x0808192b19080808ULL, 0x0808192b19081919ULL, 0x0808192b19082b08ULL,
+    0x0808192b19190819ULL, 0x0808192b19191908ULL, 0x0808192b192b0808ULL, 0x0808192b2b080819ULL,
+    0x0808192b2b081908ULL, 0x0808192b2b190808ULL, 0x08082b0808080808ULL, 0x08082b080808082bULL,
+    0x08082b0808081919ULL, 0x08082b0808082b08ULL, 0x08082b0808190819ULL, 0x08082b0808191908ULL,
+    0x08082b080819192bULL, 0x08082b0808192b19ULL, 0x08082b08082b0808ULL, 0x08082b08082b1919ULL,
+    0x08082b08082b2b2bULL, 0x08082b0819080819ULL, 0x08082b0819081908ULL, 0x08082b081908192bULL,
+    0x08082b0819082b19ULL, 0x08082b0819190808ULL, 0x08082b081919082bULL, 0x08082b0819191919ULL,
+    0x08082b0819192b08ULL, 0x08082b08192b0819ULL, 0x08082b08192b1908ULL, 0x08082b082b080808ULL,
+    0x08082b082b081919ULL, 0x08082b082b191908ULL, 0x08082b082b2b2b2bULL, 0x08082b1908080819ULL,
+    0x08082b1908081908ULL, 0x08082b1908190808ULL, 0x08082b190819082bULL, 0x08082b1908191919ULL,
+    0x08082b1908192b08ULL, 0x08082b19082b0819ULL, 0x08082b1919080808ULL, 0x08082b1919081919ULL,
+    0x08082b1919082b08ULL, 0x08082b1919190819ULL, 0x08082b1919191908ULL, 0x08082b19192b0808ULL,
+    0x08082b192b080819ULL, 0x08082b192b190808ULL, 0x08082b2b08080808ULL, 0x08082b2b08190819ULL,
+    0x08082b2b08191908ULL, 0x08082b2b082b082bULL, 0x08082b2b082b2b08ULL, 0x08082b2b082b2b2bULL,
+    0x08082b2b19190808ULL, 0x08082b2b2b192b19ULL, 0x0819080808080819ULL, 0x0819080808081908ULL,
+    0x081908080808192bULL, 0x0819080808082b19ULL, 0x0819080808190808ULL, 0x081908080819082bULL,
+    0x0819080808191919ULL, 0x0819080808192b08ULL, 0x08190808082b0819ULL, 0x08190808082b1908ULL,
+    0x08190808082b192bULL, 0x0819080819080808ULL, 0x081908081908082bULL, 0x0819080819081919ULL,
+    0x0819080819082b08ULL, 0x0819080819190819ULL, 0x0819080819191908ULL, 0x081908081919192bULL,
+    0x0819080819192b19ULL, 0x08190808192b0808ULL, 0x08190808192b082bULL, 0x08190808192b1919ULL,
+    0x08190808192b2b08ULL, 0x081908082b080819ULL, 0x081908082b081908ULL, 0x081908082b08192bULL,
+    0x081908082b190808ULL, 0x081908082b191919ULL, 0x081908082b192b08ULL, 0x081908082b2b0819ULL,
+    0x081908082b2b1908ULL, 0x0819081908080808ULL, 0x081908190808082bULL, 0x0819081908081919ULL,
+    0x0819081908082b08ULL, 0x0819081908082b2bULL, 0x0819081908190819ULL, 0x0819081908191908ULL,
+    0x081908190819192bULL, 0x0819081908192b19ULL, 0x08190819082b0808ULL, 0x08190819082b082bULL,
+    0x08190819082b1919ULL, 0x08190819082b2b08ULL, 0x0819081919080819ULL, 0x0819081919081908ULL,
+    0x081908191908192bULL, 0x0819081919082b19ULL, 0x0819081919190808ULL, 0x081908191919082bULL,
+    0x0819081919191919ULL, 0x0819081919192b08ULL, 0x08190819192b0819ULL, 0x08190819192b1908ULL,
+    0x081908192b080808ULL, 0x081908192b08082bULL, 0x081908192b081919ULL, 0x081908192b082b08ULL,
+    0x081908192b190819ULL, 0x081908192b191908ULL, 0x0819082b08080819ULL, 0x0819082b08081908ULL,
+    0x0819082b08082b19ULL, 0x0819082b08190808ULL, 0x0819082b08191919ULL, 0x0819082b082b0819ULL,
+    0x0819082b082b1908ULL, 0x0819082b19080808ULL, 0x0819082b19081919ULL, 0x0819082b19190819ULL,
+    0x0819082b19191908ULL, 0x0819082b2b080819ULL, 0x0819082b2b081908ULL, 0x0819082b2b190808ULL,
+    0x0819190808080808ULL, 0x081919080808082bULL, 0x0819190808081919ULL, 0x0819190808082b08ULL,
+    0x0819190808190819ULL, 0x0819190808191908ULL, 0x081919080819192bULL, 0x0819190808192b19ULL,
+    0x08191908082b0808ULL, 0x08191908082b1919ULL, 0x08191908082b2b08ULL, 0x0819190819080819ULL,
+    0x0819190819081908ULL, 0x081919081908192bULL, 0x0819190819082b19ULL, 0x0819190819190808ULL,
+    0x081919081919082bULL, 0x0819190819191919ULL, 0x0819190819192b08ULL, 0x08191908192b0819ULL,
+    0x08191908192b1908ULL, 0x081919082b080808ULL, 0x081919082b08082bULL, 0x081919082b081919ULL,
+    0x081919082b082b08ULL, 0x081919082b190819ULL, 0x081919082b191908ULL, 0x081919082b2b0808ULL,
+    0x0819191908080819ULL, 0x0819191908081908ULL, 0x081919190808192bULL, 0x0819191908082b19ULL,
+    0x0819191908190808ULL, 0x081919190819082bULL, 0x0819191908191919ULL, 0x0819191908192b08ULL,
+    0x08191919082b0819ULL, 0x08191919082b1908ULL, 0x0819191919080808ULL, 0x081919191908082bULL,
+    0x0819191919081919ULL, 0x0819191919082b08ULL, 0x0819191919190819ULL, 0x0819191919191908ULL,
+    0x08191919192b0808ULL, 0x081919192b080819ULL, 0x081919192b081908ULL, 0x081919192b190808ULL,
+    0x0819192b08080808ULL, 0x0819192b08081919ULL, 0x0819192b08082b08ULL, 0x0819192b08190819ULL,
+    0x0819192b08191908ULL, 0x0819192b082b0808ULL, 0x0819192b19080819ULL, 0x0819192b19081908ULL,
+    0x0819192b19190808ULL, 0x0819192b2b080808ULL, 0x0819192b2b2b2b2bULL, 0x08192b0808080819ULL,
+    0x08192b0808081908ULL, 0x08192b080808192bULL, 0x08192b0808082b19ULL, 0x08192b0808190808ULL,
+    0x08192b0808191919ULL, 0x08192b0808192b08ULL, 0x08192b08082b0819ULL, 0x08192b0819080808ULL,
+    0x08192b081908082bULL, 0x08192b0819081919ULL, 0x08192b0819082b08ULL, 0x08192b0819190819ULL,
+    0x08192b0819191908ULL, 0x08192b08192b0808ULL, 0x08192b082b080819ULL, 0x08192b082b081908ULL,
+    0x08192b1908080808ULL, 0x08192b190808082bULL, 0x08192b1908081919ULL, 0x08192b1908082b08ULL,
+    0x08192b1908190819ULL, 0x08192b1908191908ULL, 0x08192b19082b0808ULL, 0x08192b1919080819ULL,
+    0x08192b1919081908ULL, 0x08192b1919190808ULL, 0x08192b19192b2b19ULL, 0x08192b192b2b082bULL,
+    0x08192b2b08081908ULL, 0x08192b2b08190808ULL, 0x08192b2b19080808ULL, 0x08192b2b1919192bULL,
+    0x082b080808080808ULL, 0x082b08080808082bULL, 0x082b080808081919ULL, 0x082b080808082b08ULL,
+    0x082b080808190819ULL, 0x082b080808191908ULL, 0x082b08080819192bULL, 0x082b080808192b19ULL,
+    0x082b0808082b0808ULL, 0x082b0808082b1919ULL, 0x082b0808082b2b2bULL, 0x082b080819080819ULL,
+    0x082b080819081908ULL, 0x082b080819190808ULL, 0x082b08081919082bULL, 0x082b080819191919ULL,
+    0x082b0808192b1908ULL, 0x082b08082b080808ULL, 0x082b08082b082b2bULL, 0x082b08082b191908ULL,
+    0x082b08082b2b2b2bULL, 0x082b081908080819ULL, 0x082b081908081908ULL, 0x082b081908190808ULL,
+    0x082b08190819082bULL, 0x082b081908191919ULL, 0x082b0819082b0819ULL, 0x082b081919080808ULL,
+    0x082b08191908082bULL, 0x082b081919081919ULL, 0x082b081919190819ULL, 0x082b081919191908ULL,
+    0x082b0819192b0808ULL, 0x082b08192b080819ULL, 0x082b08192b081908ULL, 0x082b08192b190808ULL,
+    0x082b082b08080808ULL, 0x082b082b08082b2bULL, 0x082b082b082b082bULL, 0x082b082b082b2b08ULL,
+    0x082b082b082b2b2bULL, 0x082b082b19081908ULL, 0x082b082b19190808ULL, 0x082b082b2b082b08ULL,
+    0x082b082b2b082b2bULL, 0x082b082b2b2b2b08ULL, 0x082b190808080819ULL, 0x082b190808081908ULL,
+    0x082b19080808192bULL, 0x082b190808082b19ULL, 0x082b190808190808ULL, 0x082b190808191919ULL,
+    0x082b190808192b08ULL, 0x082b1908082b0819ULL, 0x082b1908082b1908ULL, 0x082b190819080808ULL,
+    0x082b19081908082bULL, 0x082b190819081919ULL, 0x082b190819082b08ULL, 0x082b190819190819ULL,
+    0x082b190819191908ULL, 0x082b1908192b0808ULL, 0x082b19082b080819ULL, 0x082b19082b081908ULL,
+    0x082b19082b190808ULL, 0x082b191908080808ULL, 0x082b191908081919ULL, 0x082b191908082b08ULL,
+    0x082b191908190819ULL, 0x082b191908191908ULL, 0x082b1919082b0808ULL, 0x082b191919080819ULL,
+    0x082b191919081908ULL, 0x082b191919190808ULL, 0x082b1919192b192bULL, 0x082b19192b080808ULL,
+    0x082b192b08080819ULL, 0x082b192b08081908ULL, 0x082b192b08190808ULL, 0x082b192b19080808ULL,
+    0x082b192b19192b19ULL, 0x082b2b0808080808ULL, 0x082b2b0808081919ULL, 0x082b2b0808190819ULL,
+    0x082b2b0808191908ULL, 0x082b2b0819080819ULL, 0x082b2b0819081908ULL, 0x082b2b0819190808ULL,
+    0x082b2b082b082b2bULL, 0x082b2b082b2b2b2bULL, 0x082b2b1908080819ULL, 0x082b2b1908081908ULL,
+    0x082b2b1908190808ULL, 0x082b2b192b191919ULL, 0x082b2b2b08082b2bULL, 0x082b2b2b082b082bULL,
+    0x082b2b2b192b1908ULL, 0x082b2b2b2b082b08ULL, 0x082b2b2b2b082b2bULL, 0x1908080808080819ULL,
+    0x1908080808081908ULL, 0x190808080808192bULL, 0x1908080808082b19ULL, 0x1908080808190808ULL,
+    0x190808080819082bULL, 0x1908080808191919ULL, 0x1908080808192b08ULL, 0x1908080808192b2bULL,
+    0x19080808082b0819ULL, 0x19080808082b1908ULL, 0x19080808082b192bULL, 0x1908080819080808ULL,
+    0x190808081908082bULL, 0x1908080819081919ULL, 0x1908080819082b08ULL, 0x1908080819082b2bULL,
+    0x1908080819190819ULL, 0x1908080819191908ULL, 0x190808081919192bULL, 0x1908080819192b19ULL,
+    0x19080808192b0808ULL, 0x19080808192b082bULL, 0x19080808192b1919ULL, 0x190808082b080819ULL,
+    0x190808082b081908ULL, 0x190808082b190808ULL, 0x190808082b191919ULL, 0x190808082b192b08ULL,
+    0x190808082b2b0819ULL, 0x190808082b2b1908ULL, 0x1908081908080808ULL, 0x190808190808082bULL,
+    0x1908081908081919ULL, 0x1908081908082b08ULL, 0x1908081908190819ULL, 0x1908081908191908ULL,
+    0x190808190819192bULL, 0x1908081908192b19ULL, 0x19080819082b0808ULL, 0x19080819082b082bULL,
+    0x19080819082b1919ULL, 0x1908081919080819ULL, 0x1908081919081908ULL, 0x190808191908192bULL,
+    0x1908081919082b19ULL, 0x1908081919190808ULL, 0x190808191919082bULL, 0x1908081919191919ULL,
+    0x1908081919192b08ULL, 0x19080819192b0819ULL, 0x19080819192b1908ULL, 0x190808192b080808ULL,
+    0x190808192b08082bULL, 0x190808192b081919ULL, 0x190808192b082b08ULL, 0x190808192b190819ULL,
+    0x190808192b191908ULL, 0x190808192b2b0808ULL, 0x1908082b08080819ULL, 0x1908082b08081908ULL,
+    0x1908082b08190808ULL, 0x1908082b0819082bULL, 0x1908082b08191919ULL, 0x1908082b08192b08ULL,
+    0x1908082b082b1908ULL, 0x1908082b19080808ULL, 0x1908082b19081919ULL, 0x1908082b19082b08ULL,
+    0x1908082b19190819ULL, 0x1908082b19191908ULL, 0x1908082b192b0808ULL, 0x1908082b2b080819ULL,
+    0x1908082b2b081908ULL, 0x1908190808080808ULL, 0x190819080808082bULL, 0x1908190808081919ULL,
+    0x1908190808082b08ULL, 0x1908190808082b2bULL, 0x1908190808190819ULL, 0x1908190808191908ULL,
+    0x190819080819192bULL, 0x1908190808192b19ULL, 0x19081908082b0808ULL, 0x19081908082b082bULL,
+    0x19081908082b1919ULL, 0x19081908082b2b08ULL, 0x1908190819080819ULL, 0x1908190819081908ULL,
+    0x190819081908192bULL, 0x1908190819082b19ULL, 0x1908190819190808ULL, 0x190819081919082bULL,
+    0x1908190819191919ULL, 0x1908190819192b08ULL, 0x19081908192b0819ULL, 0x19081908192b1908ULL,
+    0x190819082b080808ULL, 0x190819082b08082bULL, 0x190819082b081919ULL, 0x190819082b082b08ULL,
+    0x190819082b190819ULL, 0x190819082b191908ULL, 0x190819082b2b0808ULL, 0x1908191908080819ULL,
+    0x1908191908081908ULL, 0x190819190808192bULL, 0x1908191908082b19ULL, 0x1908191908190808ULL,
+    0x190819190819082bULL, 0x1908191908191919ULL, 0x1908191908192b08ULL, 0x19081919082b0819ULL,
+    0x19081919082b1908ULL, 0x1908191919080808ULL, 0x190819191908082bULL, 0x1908191919081919ULL,
+    0x1908191919082b08ULL, 0x1908191919190819ULL, 0x1908191919191908ULL, 0x19081919192b0808ULL,
+    0x19081919192b2b2bULL, 0x190819192b080819ULL, 0x190819192b081908ULL, 0x190819192b190808ULL,
+    0x1908192b08080808ULL, 0x1908192b0808082bULL, 0x1908192b08081919ULL, 0x1908192b08082b08ULL,
+    0x1908192b08190819ULL, 0x1908192b08191908ULL, 0x1908192b082b0808ULL, 0x1908192b19080819ULL,
+    0x1908192b19081908ULL, 0x1908192b19190808ULL, 0x1908192b2b080808ULL, 0x1908192b2b2b1919ULL,
+    0x19082b0808080819ULL, 0x19082b0808081908ULL, 0x19082b0808082b19ULL, 0x19082b0808190808ULL,
+    0x19082b080819082bULL, 0x19082b0808191919ULL, 0x19082b0808192b08ULL, 0x19082b08082b0819ULL,
+    0x19082b08082b1908ULL, 0x19082b0819080808ULL, 0x19082b081908082bULL, 0x19082b0819081919ULL,
+    0x19082b0819082b08ULL, 0x19082b0819190819ULL, 0x19082b0819191908ULL, 0x19082b08192b0808ULL,
+    0x19082b082b081908ULL, 0x19082b082b190808ULL, 0x19082b1908080808ULL, 0x19082b190808082bULL,
+    0x19082b1908081919ULL, 0x19082b1908082b08ULL, 0x19082b1908190819ULL, 0x19082b1908191908ULL,
+    0x19082b19082b0808ULL, 0x19082b1919080819ULL, 0x19082b1919081908ULL, 0x19082b1919190808ULL,
+    0x19082b192b080808ULL, 0x19082b192b19192bULL, 0x19082b2b08080819ULL, 0x19082b2b08081908ULL,
+    0x19082b2b08190808ULL, 0x19082b2b19080808ULL, 0x1919080808080808ULL, 0x191908080808082bULL,
+    0x1919080808081919ULL, 0x1919080808082b08ULL, 0x1919080808190819ULL, 0x1919080808191908ULL,
+    0x191908080819192bULL, 0x1919080808192b19ULL, 0x19190808082b0808ULL, 0x19190808082b082bULL,
+    0x19190808082b1919ULL, 0x19190808082b2b08ULL, 0x1919080819080819ULL, 0x1919080819081908ULL,
+    0x191908081908192bULL, 0x1919080819082b19ULL, 0x1919080819190808ULL, 0x191908081919082bULL,
+    0x1919080819191919ULL, 0x1919080819192b08ULL, 0x19190808192b0819ULL, 0x19190808192b1908ULL,
+    0x191908082b080808ULL, 0x191908082b08082bULL, 0x191908082b081919ULL, 0x191908082b082b08ULL,
+    0x191908082b190819ULL, 0x191908082b191908ULL, 0x1919081908080819ULL, 0x1919081908081908ULL,
+    0x191908190808192bULL, 0x1919081908082b19ULL, 0x1919081908190808ULL, 0x191908190819082bULL,
+    0x1919081908191919ULL, 0x1919081908192b08ULL, 0x19190819082b0819ULL, 0x19190819082b1908ULL,
+    0x1919081919080808ULL, 0x191908191908082bULL, 0x1919081919081919ULL, 0x1919081919082b08ULL,
+    0x1919081919190819ULL, 0x1919081919191908ULL, 0x19190819192b0808ULL, 0x191908192b080819ULL,
+    0x191908192b081908ULL, 0x191908192b190808ULL, 0x1919082b08080808ULL, 0x1919082b08081919ULL,
+    0x1919082b08082b08ULL, 0x1919082b08190819ULL, 0x1919082b08191908ULL, 0x1919082b082b0808ULL,
+    0x1919082b19080819ULL, 0x1919082b19081908ULL, 0x1919082b19190808ULL, 0x1919082b192b2b19ULL,
+    0x1919082b2b080808ULL, 0x1919190808080819ULL, 0x1919190808081908ULL, 0x191919080808192bULL,
+    0x1919190808082b19ULL, 0x1919190808190808ULL, 0x191919080819082bULL, 0x1919190808191919ULL,
+    0x1919190808192b08ULL, 0x19191908082b0819ULL, 0x19191908082b1908ULL, 0x1919190819080808ULL,
+    0x191919081908082bULL, 0x1919190819081919ULL, 0x1919190819082b08ULL, 0x1919190819190819ULL,
+    0x1919190819191908ULL, 0x19191908192b0808ULL, 0x191919082b080819ULL, 0x191919082b081908ULL,
+    0x191919082b190808ULL, 0x1919191908080808ULL, 0x191919190808082bULL, 0x1919191908081919ULL,
+    0x1919191908082b08ULL, 0x1919191908190819ULL, 0x1919191908191908ULL, 0x19191919082b0808ULL,
+    0x1919191919080819ULL, 0x1919191919081908ULL, 0x1919191919190808ULL, 0x191919192b080808ULL,
+    0x1919192b08080819ULL, 0x1919192b08081908ULL, 0x1919192b08190808ULL, 0x1919192b082b192bULL,
+    0x1919192b19080808ULL, 0x19192b0808080808ULL, 0x19192b080808082bULL, 0x19192b0808081919ULL,
+    0x19192b0808082b08ULL, 0x19192b0808190819ULL, 0x19192b0808191908ULL, 0x19192b08082b0808ULL,
+    0x19192b0819080819ULL, 0x19192b0819081908ULL, 0x19192b0819190808ULL, 0x19192b0819192b2bULL,
+    0x19192b082b080808ULL, 0x19192b1908080819ULL, 0x19192b1908081908ULL, 0x19192b1908190808ULL,
+    0x19192b1919080808ULL, 0x19192b2b08080808ULL, 0x19192b2b08192b19ULL, 0x19192b2b2b081919ULL,
+    0x19192b2b2b2b2b08ULL, 0x192b080808080819ULL, 0x192b080808081908ULL, 0x192b08080808192bULL,
+    0x192b080808190808ULL, 0x192b08080819082bULL, 0x192b080808191919ULL, 0x192b080808192b08ULL,
+    0x192b0808082b0819ULL, 0x192b0808082b1908ULL, 0x192b080819080808ULL, 0x192b080819081919ULL,
+    0x192b080819082b08ULL, 0x192b080819190819ULL, 0x192b080819191908ULL, 0x192b0808192b0808ULL,
+    0x192b08082b081908ULL, 0x192b08082b190808ULL, 0x192b081908080808ULL, 0x192b08190808082bULL,
+    0x192b081908081919ULL, 0x192b081908082b08ULL, 0x192b081908190819ULL, 0x192b081908191908ULL,
+    0x192b0819082b0808ULL, 0x192b081919080819ULL, 0x192b081919081908ULL, 0x192b081919190808ULL,
+    0x192b08192b080808ULL, 0x192b08192b192b19ULL, 0x192b082b08081908ULL, 0x192b082b08190808ULL,
+    0x192b082b19080808ULL, 0x192b082b1919192bULL, 0x192b082b2b2b0819ULL, 0x192b190808080808ULL,
+    0x192b190808081919ULL, 0x192b190808082b08ULL, 0x192b190808190819ULL, 0x192b190808191908ULL,
+    0x192b1908082b0808ULL, 0x192b190819080819ULL, 0x192b190819081908ULL, 0x192b190819190808ULL,
+    0x192b19082b080808ULL, 0x192b191908080819ULL, 0x192b191908081908ULL, 0x192b191908190808ULL,
+    0x192b191919080808ULL, 0x192b191919082b2bULL, 0x192b1919192b2b08ULL, 0x192b19192b19082bULL,
+    0x192b192b08080808ULL, 0x192b192b2b191908ULL, 0x192b2b0808080819ULL, 0x192b2b0808081908ULL,
+    0x192b2b0808190808ULL, 0x192b2b08192b1919ULL, 0x192b2b082b192b08ULL, 0x192b2b1908080808ULL,
+    0x192b2b19082b2b2bULL, 0x192b2b2b1908082bULL, 0x192b2b2b2b2b0819ULL, 0x2b08080808080808ULL,
+    0x2b0808080808082bULL, 0x2b08080808081919ULL, 0x2b08080808082b08ULL, 0x2b08080808190819ULL,
+    0x2b08080808191908ULL, 0x2b08080808192b19ULL, 0x2b080808082b0808ULL, 0x2b080808082b1919ULL,
+    0x2b08080819080819ULL, 0x2b08080819081908ULL, 0x2b08080819190808ULL, 0x2b0808081919082bULL,
+    0x2b08080819191919ULL, 0x2b08080819192b08ULL, 0x2b080808192b0819ULL, 0x2b0808082b080808ULL,
+    0x2b0808082b081919ULL, 0x2b0808082b190819ULL, 0x2b0808082b191908ULL, 0x2b08081908080819ULL,
+    0x2b08081908081908ULL, 0x2b08081908082b19ULL, 0x2b08081908190808ULL, 0x2b0808190819082bULL,
+    0x2b08081908191919ULL, 0x2b08081908192b08ULL, 0x2b080819082b0819ULL, 0x2b080819082b1908ULL,
+    0x2b08081919080808ULL, 0x2b0808191908082bULL, 0x2b08081919081919ULL, 0x2b08081919082b08ULL,
+    0x2b08081919190819ULL, 0x2b08081919191908ULL, 0x2b0808192b080819ULL, 0x2b0808192b081908ULL,
+    0x2b0808192b190808ULL, 0x2b0808192b2b2b19ULL, 0x2b08082b08080808ULL, 0x2b08082b08081919ULL,
+    0x2b08082b08082b2bULL, 0x2b08082b08190819ULL, 0x2b08082b08191908ULL, 0x2b08082b19080819ULL,
+    0x2b08082b19081908ULL, 0x2b08082b19190808ULL, 0x2b08190808080819ULL, 0x2b08190808081908ULL,
+    0x2b0819080808192bULL, 0x2b08190808082b19ULL, 0x2b08190808190808ULL, 0x2b0819080819082bULL,
+    0x2b08190808191919ULL, 0x2b08190808192b08ULL, 0x2b081908082b0819ULL, 0x2b08190819080808ULL,
+    0x2b0819081908082bULL, 0x2b08190819081919ULL, 0x2b08190819082b08ULL, 0x2b08190819190819ULL,
+    0x2b08190819191908ULL, 0x2b081908192b0808ULL, 0x2b0819082b080819ULL, 0x2b0819082b081908ULL,
+    0x2b0819082b190808ULL, 0x2b08191908080808ULL, 0x2b0819190808082bULL, 0x2b08191908081919ULL,
+    0x2b08191908082b08ULL, 0x2b08191908190819ULL, 0x2b08191908191908ULL, 0x2b081919082b0808ULL,
+    0x2b08191919080819ULL, 0x2b08191919081908ULL, 0x2b08191919190808ULL, 0x2b0819192b080808ULL,
+    0x2b0819192b082b2bULL, 0x2b08192b08080819ULL, 0x2b08192b08081908ULL, 0x2b08192b08190808ULL,
+    0x2b08192b082b2b19ULL, 0x2b08192b19080808ULL, 0x2b082b0808080808ULL, 0x2b082b0808081919ULL,
+    0x2b082b0808190819ULL, 0x2b082b0808191908ULL, 0x2b082b0819080819ULL, 0x2b082b0819081908ULL,
+    0x2b082b0819190808ULL, 0x2b082b082b2b082bULL, 0x2b082b1908080819ULL, 0x2b082b1908081908ULL,
+    0x2b082b1919080808ULL, 0x2b082b19192b1919ULL, 0x2b082b2b082b082bULL, 0x2b082b2b19192b08ULL,
+    0x2b082b2b19192b2bULL, 0x2b082b2b2b08082bULL, 0x2b082b2b2b2b082bULL, 0x2b19080808080819ULL,
+    0x2b19080808081908ULL, 0x2b19080808082b19ULL, 0x2b19080808190808ULL, 0x2b1908080819082bULL,
+    0x2b19080808191919ULL, 0x2b19080808192b08ULL, 0x2b190808082b1908ULL, 0x2b19080819080808ULL,
+    0x2b1908081908082bULL, 0x2b19080819081919ULL, 0x2b19080819082b08ULL, 0x2b19080819190819ULL,
+    0x2b19080819191908ULL, 0x2b190808192b0808ULL, 0x2b1908082b080819ULL, 0x2b1908082b081908ULL,
+    0x2b1908082b190808ULL, 0x2b19081908080808ULL, 0x2b19081908081919ULL, 0x2b19081908190819ULL,
+    0x2b19081908191908ULL, 0x2b19081919080819ULL, 0x2b19081919081908ULL, 0x2b19081919190808ULL,
+    0x2b19081919192b2bULL, 0x2b19082b08080819ULL, 0x2b19082b08081908ULL, 0x2b19082b08190808ULL,
+    0x2b19082b19080808ULL, 0x2b19082b2b2b192bULL, 0x2b19190808080808ULL, 0x2b1919080808082bULL,
+    0x2b19190808081919ULL, 0x2b19190808082b08ULL, 0x2b19190808190819ULL, 0x2b19190808191908ULL,
+    0x2b191908082b0808ULL, 0x2b19190819080819ULL, 0x2b19190819081908ULL, 0x2b19190819190808ULL,
+    0x2b1919082b080808ULL, 0x2b1919082b19192bULL, 0x2b19191908080819ULL, 0x2b19191908081908ULL,
+    0x2b19191908190808ULL, 0x2b19191919080808ULL, 0x2b1919192b192b08ULL, 0x2b1919192b2b0819ULL,
+    0x2b19192b08080808ULL, 0x2b19192b1908192bULL, 0x2b19192b192b1908ULL, 0x2b192b0808080819ULL,
+    0x2b192b0808081908ULL, 0x2b192b0808190808ULL, 0x2b192b08082b192bULL, 0x2b192b0819080808ULL,
+    0x2b192b082b2b2b19ULL, 0x2b192b1908080808ULL, 0x2b192b1919082b19ULL, 0x2b192b191919082bULL,
+    0x2b192b2b2b190808ULL, 0x2b2b080808080808ULL, 0x2b2b080808081919ULL, 0x2b2b080808082b2bULL,
+    0x2b2b080808191908ULL, 0x2b2b0808082b082bULL, 0x2b2b0808082b2b2bULL, 0x2b2b080819080819ULL,
+    0x2b2b080819081908ULL, 0x2b2b080819190808ULL, 0x2b2b08082b2b082bULL, 0x2b2b08082b2b2b2bULL,
+    0x2b2b081919080808ULL, 0x2b2b0819192b1919ULL, 0x2b2b082b0808082bULL, 0x2b2b082b08082b2bULL,
+    0x2b2b082b082b082bULL, 0x2b2b082b082b2b08ULL, 0x2b2b082b082b2b2bULL, 0x2b2b082b2b08082bULL,
+    0x2b2b082b2b082b08ULL, 0x2b2b082b2b082b2bULL, 0x2b2b082b2b2b2b08ULL, 0x2b2b190808080819ULL,
+    0x2b2b190808081908ULL, 0x2b2b190808190808ULL, 0x2b2b190819080808ULL, 0x2b2b19082b082b19ULL,
+    0x2b2b19082b2b1908ULL, 0x2b2b191908080808ULL, 0x2b2b191908192b19ULL, 0x2b2b192b19190819ULL,
+    0x2b2b2b0808082b2bULL, 0x2b2b2b08082b2b08ULL, 0x2b2b2b082b2b082bULL, 0x2b2b2b1919191908ULL,
+    0x2b2b2b192b08192bULL, 0x2b2b2b2b08082b08ULL, 0x2b2b2b2b08082b2bULL, 0x2b2b2b2b082b0808ULL,
+    0x2b2b2b2b082b082bULL, 0x2b2b2b2b082b2b08ULL, 0x2b2b2b2b2b082b08ULL, 0x2b2b2b2b2b2b2b2bULL,
+};
+// iq3s_grid[512]: extracted verbatim from ggml-common.h (GGML_COMMON_IMPL).
+// index = qs byte | (qh bit << 8) (9 bits).
+alignas(64) static constexpr uint32_t kIq3sGrid[512] = {
+    0x01010101u, 0x01010103u, 0x01010105u, 0x0101010bu, 0x0101010fu, 0x01010301u, 0x01010303u, 0x01010305u,
+    0x01010309u, 0x0101030du, 0x01010501u, 0x01010503u, 0x0101050bu, 0x01010707u, 0x01010901u, 0x01010905u,
+    0x0101090bu, 0x0101090fu, 0x01010b03u, 0x01010b07u, 0x01010d01u, 0x01010d05u, 0x01010f03u, 0x01010f09u,
+    0x01010f0fu, 0x01030101u, 0x01030103u, 0x01030105u, 0x01030109u, 0x01030301u, 0x01030303u, 0x0103030bu,
+    0x01030501u, 0x01030507u, 0x0103050fu, 0x01030703u, 0x0103070bu, 0x01030909u, 0x01030d03u, 0x01030d0bu,
+    0x01030f05u, 0x01050101u, 0x01050103u, 0x0105010bu, 0x0105010fu, 0x01050301u, 0x01050307u, 0x0105030du,
+    0x01050503u, 0x0105050bu, 0x01050701u, 0x01050709u, 0x01050905u, 0x0105090bu, 0x0105090fu, 0x01050b03u,
+    0x01050b07u, 0x01050f01u, 0x01050f07u, 0x01070107u, 0x01070303u, 0x0107030bu, 0x01070501u, 0x01070505u,
+    0x01070703u, 0x01070707u, 0x0107070du, 0x01070909u, 0x01070b01u, 0x01070b05u, 0x01070d0fu, 0x01070f03u,
+    0x01070f0bu, 0x01090101u, 0x01090307u, 0x0109030fu, 0x01090503u, 0x01090509u, 0x01090705u, 0x01090901u,
+    0x01090907u, 0x01090b03u, 0x01090f01u, 0x010b0105u, 0x010b0109u, 0x010b0501u, 0x010b0505u, 0x010b050du,
+    0x010b0707u, 0x010b0903u, 0x010b090bu, 0x010b090fu, 0x010b0d0du, 0x010b0f07u, 0x010d010du, 0x010d0303u,
+    0x010d0307u, 0x010d0703u, 0x010d0b05u, 0x010d0f03u, 0x010f0101u, 0x010f0105u, 0x010f0109u, 0x010f0501u,
+    0x010f0505u, 0x010f050du, 0x010f0707u, 0x010f0b01u, 0x010f0b09u, 0x03010101u, 0x03010103u, 0x03010105u,
+    0x03010109u, 0x03010301u, 0x03010303u, 0x03010307u, 0x0301030bu, 0x0301030fu, 0x03010501u, 0x03010505u,
+    0x03010703u, 0x03010709u, 0x0301070du, 0x03010b09u, 0x03010b0du, 0x03010d03u, 0x03010f05u, 0x03030101u,
+    0x03030103u, 0x03030107u, 0x0303010du, 0x03030301u, 0x03030309u, 0x03030503u, 0x03030701u, 0x03030707u,
+    0x03030903u, 0x03030b01u, 0x03030b05u, 0x03030f01u, 0x03030f0du, 0x03050101u, 0x03050305u, 0x0305030bu,
+    0x0305030fu, 0x03050501u, 0x03050509u, 0x03050705u, 0x03050901u, 0x03050907u, 0x03050b0bu, 0x03050d01u,
+    0x03050f05u, 0x03070103u, 0x03070109u, 0x0307010fu, 0x03070301u, 0x03070307u, 0x03070503u, 0x0307050fu,
+    0x03070701u, 0x03070709u, 0x03070903u, 0x03070d05u, 0x03070f01u, 0x03090107u, 0x0309010bu, 0x03090305u,
+    0x03090309u, 0x03090703u, 0x03090707u, 0x03090905u, 0x0309090du, 0x03090b01u, 0x03090b09u, 0x030b0103u,
+    0x030b0301u, 0x030b0307u, 0x030b0503u, 0x030b0701u, 0x030b0705u, 0x030b0b03u, 0x030d0501u, 0x030d0509u,
+    0x030d050fu, 0x030d0909u, 0x030d090du, 0x030f0103u, 0x030f0107u, 0x030f0301u, 0x030f0305u, 0x030f0503u,
+    0x030f070bu, 0x030f0903u, 0x030f0d05u, 0x030f0f01u, 0x05010101u, 0x05010103u, 0x05010107u, 0x0501010bu,
+    0x0501010fu, 0x05010301u, 0x05010305u, 0x05010309u, 0x0501030du, 0x05010503u, 0x05010507u, 0x0501050fu,
+    0x05010701u, 0x05010705u, 0x05010903u, 0x05010907u, 0x0501090bu, 0x05010b01u, 0x05010b05u, 0x05010d0fu,
+    0x05010f01u, 0x05010f07u, 0x05010f0bu, 0x05030101u, 0x05030105u, 0x05030301u, 0x05030307u, 0x0503030fu,
+    0x05030505u, 0x0503050bu, 0x05030703u, 0x05030709u, 0x05030905u, 0x05030b03u, 0x05050103u, 0x05050109u,
+    0x0505010fu, 0x05050503u, 0x05050507u, 0x05050701u, 0x0505070fu, 0x05050903u, 0x05050b07u, 0x05050b0fu,
+    0x05050f03u, 0x05050f09u, 0x05070101u, 0x05070105u, 0x0507010bu, 0x05070303u, 0x05070505u, 0x05070509u,
+    0x05070703u, 0x05070707u, 0x05070905u, 0x05070b01u, 0x05070d0du, 0x05090103u, 0x0509010fu, 0x05090501u,
+    0x05090507u, 0x05090705u, 0x0509070bu, 0x05090903u, 0x05090f05u, 0x05090f0bu, 0x050b0109u, 0x050b0303u,
+    0x050b0505u, 0x050b070fu, 0x050b0901u, 0x050b0b07u, 0x050b0f01u, 0x050d0101u, 0x050d0105u, 0x050d010fu,
+    0x050d0503u, 0x050d0b0bu, 0x050d0d03u, 0x050f010bu, 0x050f0303u, 0x050f050du, 0x050f0701u, 0x050f0907u,
+    0x050f0b01u, 0x07010105u, 0x07010303u, 0x07010307u, 0x0701030bu, 0x0701030fu, 0x07010505u, 0x07010703u,
+    0x07010707u, 0x0701070bu, 0x07010905u, 0x07010909u, 0x0701090fu, 0x07010b03u, 0x07010d07u, 0x07010f03u,
+    0x07030103u, 0x07030107u, 0x0703010bu, 0x07030309u, 0x07030503u, 0x07030507u, 0x07030901u, 0x07030d01u,
+    0x07030f05u, 0x07030f0du, 0x07050101u, 0x07050305u, 0x07050501u, 0x07050705u, 0x07050709u, 0x07050b01u,
+    0x07070103u, 0x07070301u, 0x07070309u, 0x07070503u, 0x07070507u, 0x0707050fu, 0x07070701u, 0x07070903u,
+    0x07070907u, 0x0707090fu, 0x07070b0bu, 0x07070f07u, 0x07090107u, 0x07090303u, 0x0709030du, 0x07090505u,
+    0x07090703u, 0x07090b05u, 0x07090d01u, 0x07090d09u, 0x070b0103u, 0x070b0301u, 0x070b0305u, 0x070b050bu,
+    0x070b0705u, 0x070b0909u, 0x070b0b0du, 0x070b0f07u, 0x070d030du, 0x070d0903u, 0x070f0103u, 0x070f0107u,
+    0x070f0501u, 0x070f0505u, 0x070f070bu, 0x09010101u, 0x09010109u, 0x09010305u, 0x09010501u, 0x09010509u,
+    0x0901050fu, 0x09010705u, 0x09010903u, 0x09010b01u, 0x09010f01u, 0x09030105u, 0x0903010fu, 0x09030303u,
+    0x09030307u, 0x09030505u, 0x09030701u, 0x0903070bu, 0x09030907u, 0x09030b03u, 0x09030b0bu, 0x09050103u,
+    0x09050107u, 0x09050301u, 0x0905030bu, 0x09050503u, 0x09050707u, 0x09050901u, 0x09050b0fu, 0x09050d05u,
+    0x09050f01u, 0x09070109u, 0x09070303u, 0x09070307u, 0x09070501u, 0x09070505u, 0x09070703u, 0x0907070bu,
+    0x09090101u, 0x09090105u, 0x09090509u, 0x0909070fu, 0x09090901u, 0x09090f03u, 0x090b010bu, 0x090b010fu,
+    0x090b0503u, 0x090b0d05u, 0x090d0307u, 0x090d0709u, 0x090d0d01u, 0x090f0301u, 0x090f030bu, 0x090f0701u,
+    0x090f0907u, 0x090f0b03u, 0x0b010105u, 0x0b010301u, 0x0b010309u, 0x0b010505u, 0x0b010901u, 0x0b010909u,
+    0x0b01090fu, 0x0b010b05u, 0x0b010d0du, 0x0b010f09u, 0x0b030103u, 0x0b030107u, 0x0b03010bu, 0x0b030305u,
+    0x0b030503u, 0x0b030705u, 0x0b030f05u, 0x0b050101u, 0x0b050303u, 0x0b050507u, 0x0b050701u, 0x0b05070du,
+    0x0b050b07u, 0x0b070105u, 0x0b07010fu, 0x0b070301u, 0x0b07050fu, 0x0b070909u, 0x0b070b03u, 0x0b070d0bu,
+    0x0b070f07u, 0x0b090103u, 0x0b090109u, 0x0b090501u, 0x0b090705u, 0x0b09090du, 0x0b0b0305u, 0x0b0b050du,
+    0x0b0b0b03u, 0x0b0b0b07u, 0x0b0d0905u, 0x0b0f0105u, 0x0b0f0109u, 0x0b0f0505u, 0x0d010303u, 0x0d010307u,
+    0x0d01030bu, 0x0d010703u, 0x0d010707u, 0x0d010d01u, 0x0d030101u, 0x0d030501u, 0x0d03050fu, 0x0d030d09u,
+    0x0d050305u, 0x0d050709u, 0x0d050905u, 0x0d050b0bu, 0x0d050d05u, 0x0d050f01u, 0x0d070101u, 0x0d070309u,
+    0x0d070503u, 0x0d070901u, 0x0d09050bu, 0x0d090907u, 0x0d090d05u, 0x0d0b0101u, 0x0d0b0107u, 0x0d0b0709u,
+    0x0d0b0d01u, 0x0d0d010bu, 0x0d0d0901u, 0x0d0f0303u, 0x0d0f0307u, 0x0f010101u, 0x0f010109u, 0x0f01010fu,
+    0x0f010501u, 0x0f010505u, 0x0f01070du, 0x0f010901u, 0x0f010b09u, 0x0f010d05u, 0x0f030105u, 0x0f030303u,
+    0x0f030509u, 0x0f030907u, 0x0f03090bu, 0x0f050103u, 0x0f050109u, 0x0f050301u, 0x0f05030du, 0x0f050503u,
+    0x0f050701u, 0x0f050b03u, 0x0f070105u, 0x0f070705u, 0x0f07070bu, 0x0f070b07u, 0x0f090103u, 0x0f09010bu,
+    0x0f090307u, 0x0f090501u, 0x0f090b01u, 0x0f0b0505u, 0x0f0b0905u, 0x0f0d0105u, 0x0f0d0703u, 0x0f0f0101u,
+};
+
+// iq3s_grid alphabet as float: {1, 3, ..., 15} == 2*c + 1 with c = byte >> 1,
+// i.e. the eight magnitudes of the direct (non-LUT-indexed) IQ3_S value table.
+alignas(64) static constexpr float kIq3sMag[8] = {1.0f, 3.0f, 5.0f, 7.0f, 9.0f, 11.0f, 13.0f, 15.0f};
+// The same eight magnitudes twice: one float zmm then holds two rows' magnitudes,
+// the vpermps expansion of the vectorised IQ3_S value table (kIq3RowLane).
+alignas(64) static constexpr float kIq3sMag32[16] = {1.0f, 3.0f, 5.0f, 7.0f, 9.0f, 11.0f, 13.0f, 15.0f,
+                                                    1.0f, 3.0f, 5.0f, 7.0f, 9.0f, 11.0f, 13.0f, 15.0f};
+// GGUF MXFP4 E2M1 magnitudes, already doubled exactly like ggml's kvalues_mxfp4
+// (d = 2^(e-128) so d * 2 * E2M1 == 2^(e-127) * E2M1, the FP4 kernel's scale).
+alignas(64) static constexpr int8_t kIqMxfp4Values[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
+
+
+// ===========================================================================
+// Decoder policies.  P1a defines IQ2_XXS only; the rest are declared for P1b.
+// ===========================================================================
+/**
+ * IQ2_XXS: 66 B / 256 values (fp16 d + 64 B qs), 8 B per 32-value sub-block,
+ * one fp16 scale per 256 values.
+ */
+struct Iq2XxsDecoder {
+  static constexpr int kBlockValues = 256;  // GGML QK_K
+  static constexpr int kBlockBytes = 66;    // fp16 d + 64 B qs
+  static constexpr int kGroupsPerBlock = kBlockValues / 32;  // 8 sub-blocks
+  static constexpr int kRawGroupBytes = 8;                   // one row, one sub-block
+  static constexpr int kGroupBytes = 16 * kRawGroupBytes;    // packed 16-row chunk block
+  static constexpr int kScaleBlockValues = 256;              // one fp16 d
+  static constexpr int kScaleBytes = 2;
+
+  static const char* name() { return "IQ2_XXS"; }
+
+  /// Byte offset of 32-value group `k_group` inside one raw GGUF row.
+  static constexpr size_t raw_group_offset(int k_group) {
+    return static_cast<size_t>(k_group / kGroupsPerBlock) * kBlockBytes + 2 +
+           static_cast<size_t>(k_group % kGroupsPerBlock) * kRawGroupBytes;
+  }
+
+  /// Copy the fp16 scale of 256-value block `k_block` of one raw row into `dst`.
+  static inline void read_scale(uint8_t* dst, const uint8_t* row, int k_block) {
+    std::memcpy(dst, row + static_cast<size_t>(k_block) * kBlockBytes, kScaleBytes);
+  }
+
+  /// Gather one 32-value group of one raw row into the packed group layout.
+  /// IQ2_XXS groups are contiguous (8 B), so this is a plain copy; IQ3_XXS
+  /// overrides it because its grid indices and its scales/signs are stored in
+  /// two disjoint halves of the block.
+  static inline void pack_group(uint8_t* dst, const uint8_t* row, int k_group) {
+    std::memcpy(dst, row + raw_group_offset(k_group), kRawGroupBytes);
+  }
+
+  /**
+   * Decode one (16-row block, 32-value group) into the 1 KB VNNI staging tile:
+   *   out[kp*32 + 2*j + t] = value(row j, k = 2*kp + t)      (bf16)
+   * `chunks` = 16 rows x 8 B (packed, see BufferB), `scales` = 16 fp16 d of the
+   * 256-value block containing this group.
+   */
+  static inline void decode_group(const uint8_t* chunks, const uint16_t* scales, ggml_bf16_t* out) {
+    for (int j = 0; j < 16; ++j) {
+      const uint8_t* q = chunks + 8 * j;
+      uint32_t aux1;
+      std::memcpy(&aux1, q + 4, sizeof(aux1));
+      const int sc = static_cast<int>(aux1 >> 28);
+      // d * (0.5 + sc) * 0.25  ==  d * (2*sc + 1) / 8: 2*(0.5+sc) and 1/8 are
+      // exact power-of-two rescalings, so this is one fp32 rounding, identical
+      // to GGML's `d * (0.5f + (aux32[1] >> 28)) * 0.25f`.
+      const float dsc = iq_fp16_to_fp32(scales[j]) * (0.5f + static_cast<float>(sc)) * 0.25f;
+      // The grid alphabet is fixed ({8, 25, 43}), so three bf16 values per row
+      // replace 32 multiplies + 32 bf16 conversions.  dsc*8 is exact (power of
+      // two) and dsc*25 / dsc*43 are the same single fp32 roundings the
+      // reference performs, so the LUT entries stay bit-identical to
+      // bf16(dsc * grid_byte).
+      const uint16_t lut[3] = {GGML_FP32_TO_BF16(dsc * 8.0f).bits, GGML_FP32_TO_BF16(dsc * 25.0f).bits,
+                               GGML_FP32_TO_BF16(dsc * 43.0f).bits};
+#pragma GCC unroll 4
+      for (int l = 0; l < 4; ++l) {
+        const uint64_t grid = kIq2xxsGrid[q[l]];
+        const uint8_t signs = kIq2xsSigns[(aux1 >> (7 * l)) & 127];
+#pragma GCC unroll 4
+        for (int p = 0; p < 4; ++p) {
+          // k = 8*l + 2p and 8*l + 2p + 1 == the k pair of VNNI tile row kp.
+          const int kp = l * 4 + p;
+          const int jj = 2 * p;
+          const uint32_t s0 = static_cast<uint32_t>((signs >> jj) & 1u) << 15;
+          const uint32_t s1 = static_cast<uint32_t>((signs >> (jj + 1)) & 1u) << 15;
+          const uint32_t v0 = lut[kIq2GridByteLut.idx[(grid >> (8 * jj)) & 0xFFu]] ^ s0;
+          const uint32_t v1 = lut[kIq2GridByteLut.idx[(grid >> (8 * jj + 8)) & 0xFFu]] ^ s1;
+          const uint32_t pair = v0 | (v1 << 16);
+          std::memcpy(out + kp * 32 + 2 * j, &pair, sizeof(pair));
+        }
+      }
+    }
+  }
+
+  /**
+   * Vectorised variant of decode_group (AVX512-VBMI + BW + BF16); P1b1.
+   *
+   * Same output contract, bit-identical values.  The group is processed as 16
+   * four-row "units" (4 l x 4 row groups); one unit is 4 rows x 8 grid values =
+   * 32 values = exactly the 32 bf16 lanes of one vpermw:
+   *
+   *   values  per unit a 32-entry zmm LUT holds the 4 rows x 8 slots
+   *           {+mag8, -mag8, +mag25, -mag25, x, x, +mag43, -mag43}
+   *           (slot = 8*m + code*2 + sign), so one vpermw yields the values
+   *           *and* applies the sign in the same instruction.
+   *   signs   vpmultishiftqb pulls sign bit 2p+t out of the 4-byte sign group
+   *           of the unit (bit 8m + 2p + t) -> 0/1 byte per value.
+   *   codes   `grid_byte & 3` is 0/1/3 for {8, 25, 43}: distinct, no LUT needed;
+   *           *2 + sign is the slot offset inside the row.
+   *   layout  vpermb transposes the 4 rows' 8 grid bytes straight into the
+   *           VNNI pair order (byte 8p + 2m + t), i.e. dword 4p + m holds the
+   *           k pair of row m, so each unit produces four 16-byte pieces that
+   *           land at out + (4l+p)*32 + 4*jg.
+   *
+   * The value magnitudes are the same three fp32 products (d*(0.5+sc)*0.25 then
+   * *8 / *25 / *43) and the same RNE bf16 conversion as the scalar path, and the
+   * sign is the same bf16 sign-bit XOR, hence bit-identical output.
+   */
+  static inline void decode_group_fast(const uint8_t* chunks, const uint16_t* scales, ggml_bf16_t* out) {
+#if defined(__AVX512VBMI__) && defined(__AVX512BW__) && defined(__AVX512BF16__)
+    const __m512i z0 = _mm512_loadu_si512(reinterpret_cast<const void*>(chunks));
+    const __m512i z1 = _mm512_loadu_si512(reinterpret_cast<const void*>(chunks + 64));
+    const __m512i aux = _mm512_permutex2var_epi8(z0, _mm512_load_si512(reinterpret_cast<const void*>(kIq2AuxIdx)), z1);
+
+    // --- the three bf16 magnitudes of every row (rows are the 16 zmm lanes) --
+    const __m512 d = _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(scales)));
+    const __m512 scf = _mm512_cvtepi32_ps(_mm512_srli_epi32(aux, 28));
+    // d * (0.5f + sc) * 0.25f, left-to-right exactly like the GGML reference.
+    const __m512 base = _mm512_mul_ps(
+        _mm512_mul_ps(d, _mm512_add_ps(scf, _mm512_set1_ps(0.5f))), _mm512_set1_ps(0.25f));
+    const __m256i p8 = reinterpret_cast<__m256i>(_mm512_cvtneps_pbh(_mm512_mul_ps(base, _mm512_set1_ps(8.0f))));
+    const __m256i p25 = reinterpret_cast<__m256i>(_mm512_cvtneps_pbh(_mm512_mul_ps(base, _mm512_set1_ps(25.0f))));
+    const __m256i p43 = reinterpret_cast<__m256i>(_mm512_cvtneps_pbh(_mm512_mul_ps(base, _mm512_set1_ps(43.0f))));
+    const __m256i sgn = _mm256_set1_epi16(static_cast<short>(0x8000));
+    const __m512i P8 = _mm512_zextsi256_si512(p8);
+    const __m512i N8 = _mm512_zextsi256_si512(_mm256_xor_si256(p8, sgn));
+    const __m512i P25 = _mm512_zextsi256_si512(p25);
+    const __m512i N25 = _mm512_zextsi256_si512(_mm256_xor_si256(p25, sgn));
+    const __m512i P43 = _mm512_zextsi256_si512(p43);
+    const __m512i N43 = _mm512_zextsi256_si512(_mm256_xor_si256(p43, sgn));
+
+    // --- four 32-entry value tables, one per 4-row group --------------------
+    const __m512i tbl_idx = _mm512_load_si512(reinterpret_cast<const void*>(kIq2TblIdx));
+    alignas(64) __m512i tbl[4];
+    for (int jg = 0; jg < 4; ++jg) {
+      const __m512i idx = _mm512_add_epi16(tbl_idx, _mm512_set1_epi16(static_cast<short>(4 * jg)));
+      const __m512i t8 = _mm512_permutex2var_epi16(P8, idx, N8);
+      const __m512i t25 = _mm512_permutex2var_epi16(P25, idx, N25);
+      const __m512i t43 = _mm512_permutex2var_epi16(P43, idx, N43);
+      tbl[jg] = _mm512_mask_mov_epi16(_mm512_mask_mov_epi16(t8, 0x0C0C0C0Cu, t25), 0xC0C0C0C0u, t43);
+    }
+
+    // --- per-l sign bytes (4 x 7-bit codes -> 8 sign bits per row) -----------
+    const __m512i signs_lo = _mm512_load_si512(reinterpret_cast<const void*>(kIq2xsSigns));
+    const __m512i signs_hi = _mm512_load_si512(reinterpret_cast<const void*>(kIq2xsSigns + 64));
+    const __m512i one8 = _mm512_set1_epi8(1);
+    const __m256i three8 = _mm256_set1_epi8(3);
+    __m256i sgn_bytes[4];
+#pragma GCC unroll 4
+    for (int l = 0; l < 4; ++l) {
+      const __m512i codes = _mm512_and_si512(_mm512_srli_epi32(aux, 7 * l), _mm512_set1_epi32(127));
+      sgn_bytes[l] = _mm512_castsi512_si256(
+          _mm512_permutex2var_epi8(signs_lo, _mm512_zextsi128_si512(_mm512_cvtepi32_epi8(codes)), signs_hi));
+    }
+
+    const __m256i pair_idx = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(kIq2PairIdx));
+    const __m256i row_bias = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(kIq2LocalRow));
+    const uint8_t* q0 = chunks;
+    const uint8_t* q1 = chunks + 8;
+    const uint8_t* q2 = chunks + 16;
+    const uint8_t* q3 = chunks + 24;
+#pragma GCC unroll 4
+    for (int l = 0; l < 4; ++l) {
+#pragma GCC unroll 4
+      for (int jg = 0; jg < 4; ++jg) {
+        // 4 x 8 grid bytes (one iq2xxs_grid entry per row) ...
+        const __m256i g = _mm256_set_epi64x(
+            static_cast<long long>(kIq2xxsGrid[q3[32 * jg + l]]), static_cast<long long>(kIq2xxsGrid[q2[32 * jg + l]]),
+            static_cast<long long>(kIq2xxsGrid[q1[32 * jg + l]]), static_cast<long long>(kIq2xxsGrid[q0[32 * jg + l]]));
+        // ... transposed to the VNNI pair order ...
+        const __m256i grid = _mm256_permutexvar_epi8(pair_idx, g);
+        // ... the unit's sign group, broadcast to every qword of the shift src
+        const __m256i sb = _mm256_permutexvar_epi8(
+            _mm256_loadu_si256(reinterpret_cast<const __m256i*>(kIq2SbIdx[jg])), sgn_bytes[l]);
+        // gcc's intrinsic takes (control, data): dest.byte[k] = (data.qword[k/8] >> control.byte[k]) & 0xFF
+        const __m256i sign = _mm256_and_si256(_mm256_multishift_epi64_epi8(pair_idx, sb), _mm256_set1_epi8(1));
+        const __m256i code2 = _mm256_slli_epi16(_mm256_and_si256(grid, three8), 1);
+        const __m256i slot = _mm256_add_epi8(_mm256_or_si256(code2, sign), row_bias);
+        const __m512i v = _mm512_permutexvar_epi16(_mm512_cvtepu8_epi16(slot), tbl[jg]);
+        // 4 dwords per unit = 8 bf16 elements at row-group jg (rows 4jg..4jg+3)
+        ggml_bf16_t* dst = out + (4 * l) * 32 + 8 * jg;
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst), _mm512_castsi512_si128(v));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + 32), _mm512_extracti32x4_epi32(v, 1));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + 64), _mm512_extracti32x4_epi32(v, 2));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + 96), _mm512_extracti32x4_epi32(v, 3));
+      }
+    }
+    (void)one8;
+#else
+    decode_group(chunks, scales, out);
+#endif
+  }
+
+  /// DEC 0 = scalar reference, DEC 1 = vectorised (bit-identical).
+  template <int DEC>
+  static inline void decode_group_sel(const uint8_t* chunks, const uint16_t* scales, ggml_bf16_t* out) {
+    if constexpr (DEC == 0) {
+      decode_group(chunks, scales, out);
+    } else {
+      decode_group_fast(chunks, scales, out);
+    }
+  }
+};
+
+// ---------------------------------------------------------------------------
+// P1b decoder slots.  Same policy interface as Iq2XxsDecoder; intentionally
+// left incomplete in P1a so that instantiating one is a compile-time error.
+// On-disk geometry for reference:
+//   IQ2_XS  : 74 B / 256 values, 9-bit grid + 7-bit sign, two 4-bit sc per 32 values
+//   IQ2_S   : 82 B / 256 values, 10-bit grid + 8-bit signs, one 4-bit sc/32
+//   IQ3_XXS : 98 B / 256 values, 4x8 grid + 7-bit sign, 4-bit sc/32
+//   IQ3_S   : 110 B / 256 values, 4x8 grid + 8-bit signs, 4-bit sc/32
+//   MXFP4   : 8.5 B / 32 values (E2M1 nibbles + one UE8M0 code), reusable as a
+//             template-parity check against amx_fp4_amx_kernel.hpp
+// ---------------------------------------------------------------------------
+// ---------------------------------------------------------------------------
+// IQ3_XXS: 98 B / 256 values (fp16 d + 96 B qs), one 32-value group = 8 grid
+// index bytes (8 x iq3xxs_grid entry, 4 values each) + 4 bytes of
+// scales_and_signs (4 x 7-bit sign code + 4-bit sub-block scale sc).
+//   y[8*l + 0..3] = d*(0.5+sc)*0.5 * grid(qs[2l+0])[0..3] * sign[0..3]
+//   y[8*l + 4..7] = d*(0.5+sc)*0.5 * grid(qs[2l+1])[0..3] * sign[4..7]
+// iq3xxs_grid's alphabet is {4, 12, 20, ..., 52, 62}, and `byte >> 3` maps it
+// onto 0..7 exactly, so one 8-entry bf16 LUT per row decodes the magnitudes.
+//
+// Unlike IQ2_XXS the per-group bytes are NOT contiguous in the GGUF row: the 8
+// grid indices live at qs + 8*g while the scales_and_signs word lives at
+// qs + 64 + 4*g.  pack_group() therefore gathers both halves; the packed group
+// is 12 B (8 + 4), i.e. exactly the on-disk bytes-per-value (no residency
+// growth: 16 * 12 + 2 * d == 98 per 256 values).
+// ---------------------------------------------------------------------------
+struct Iq3XxsDecoder {
+  static constexpr int kBlockValues = 256;  // GGML QK_K
+  static constexpr int kBlockBytes = 98;    // fp16 d + 96 B qs
+  static constexpr int kGroupsPerBlock = kBlockValues / 32;  // 8 sub-blocks
+  static constexpr int kRawGroupBytes = 12;                  // 8 grid idx + 4 scale/sign
+  static constexpr int kGroupBytes = 16 * kRawGroupBytes;    // packed 16-row chunk block
+  static constexpr int kScaleBlockValues = 256;              // one fp16 d
+  static constexpr int kScaleBytes = 2;
+
+  static const char* name() { return "IQ3_XXS"; }
+
+  /// Byte offset of the 8 grid index bytes of group `k_group` in a raw GGUF row
+  /// (block = fp16 d + 96 B qs; qs + 8*ib).
+  static constexpr size_t raw_group_offset(int k_group) {
+    return static_cast<size_t>(k_group / kGroupsPerBlock) * kBlockBytes + 2 +
+           static_cast<size_t>(k_group % kGroupsPerBlock) * 8;
+  }
+
+  /// Byte offset of the scales_and_signs word of group `k_group`: the last
+  /// 32 B of the block (qs + 64 == block + 2 + 64 == block + 98 - 32).
+  static constexpr size_t raw_aux_offset(int k_group) {
+    return static_cast<size_t>(k_group / kGroupsPerBlock) * kBlockBytes + (kBlockBytes - 32) +
+           static_cast<size_t>(k_group % kGroupsPerBlock) * 4;
+  }
+
+  static inline void read_scale(uint8_t* dst, const uint8_t* row, int k_block) {
+    std::memcpy(dst, row + static_cast<size_t>(k_block) * kBlockBytes, kScaleBytes);
+  }
+
+  /// Gather one 32-value group of one raw row (two disjoint halves).
+  static inline void pack_group(uint8_t* dst, const uint8_t* row, int k_group) {
+    std::memcpy(dst, row + raw_group_offset(k_group), 8);
+    std::memcpy(dst + 8, row + raw_aux_offset(k_group), 4);
+  }
+
+  /**
+   * Decode one (16-row block, 32-value group) into the 1 KB VNNI staging tile
+   * (same contract as Iq2XxsDecoder::decode_group):
+   *   out[kp*32 + 2*j + t] = value(row j, k = 2*kp + t)
+   * `chunks` = 16 rows x 12 B (8 grid indices + 4 scale/sign bytes),
+   * `scales` = 16 fp16 d of the 256-value block containing this group.
+   */
+  static inline void decode_group(const uint8_t* chunks, const uint16_t* scales, ggml_bf16_t* out) {
+    for (int j = 0; j < 16; ++j) {
+      const uint8_t* q = chunks + kRawGroupBytes * j;
+      uint32_t aux;
+      std::memcpy(&aux, q + 8, sizeof(aux));
+      const int sc = static_cast<int>(aux >> 28);
+      // d * (0.5 + sc) * 0.5, identical to ggml's
+      // `d * (0.5f + (aux32[1] >> 28)) * 0.5f` (0.5 is an exact rescaling).
+      const float db = iq_fp16_to_fp32(scales[j]) * (0.5f + static_cast<float>(sc)) * 0.5f;
+      // iq3xxs_grid's alphabet is {4, 12, 20, 28, 36, 44, 52, 62}: eight bf16
+      // values per row replace 32 multiplies, and byte >> 3 is the alphabet
+      // index (values are 4 + 8*c for c < 7, and 62 >> 3 == 7).
+      uint16_t lut[8];
+#pragma GCC unroll 8
+      for (int c = 0; c < 8; ++c) {
+        lut[c] = GGML_FP32_TO_BF16(db * kIq3Mag[c]).bits;
+      }
+#pragma GCC unroll 4
+      for (int l = 0; l < 4; ++l) {
+        const uint32_t g1 = kIq3xxsGrid[q[2 * l + 0]];
+        const uint32_t g2 = kIq3xxsGrid[q[2 * l + 1]];
+        const uint8_t signs = kIq2xsSigns[(aux >> (7 * l)) & 127];
+#pragma GCC unroll 4
+        for (int p = 0; p < 4; ++p) {
+          // p < 2 reads grid1 bytes 0..3, p >= 2 reads grid2 bytes 0..3, and
+          // k = 8*l + 2p + t, so kp = 4*l + p (the VNNI tile row).
+          const uint32_t g = (p < 2) ? g1 : g2;
+          const int jj = (p & 1) * 2;  // grid byte pair inside the 4-byte entry
+          const int sbit = 2 * p;      // sign bit of the k pair (k = 8*l + 2p + t)
+          const uint32_t s0 = static_cast<uint32_t>((signs >> sbit) & 1u) << 15;
+          const uint32_t s1 = static_cast<uint32_t>((signs >> (sbit + 1)) & 1u) << 15;
+          const uint32_t v0 = lut[((g >> (8 * jj)) >> 3) & 7u] ^ s0;
+          const uint32_t v1 = lut[((g >> (8 * jj + 8)) >> 3) & 7u] ^ s1;
+          const uint32_t pair = v0 | (v1 << 16);
+          std::memcpy(out + (4 * l + p) * 32 + 2 * j, &pair, sizeof(pair));
+        }
+      }
+    }
+  }
+
+  /**
+   * Vectorised variant of decode_group (AVX512-VBMI + BW + BF16); P1b2a.
+   *
+   * Same output contract, bit-identical values.  The group is processed as 16
+   * four-row "units" (4 l x 4 row groups); one unit = 4 rows x the 8 values of
+   * one l = 32 values = exactly the 32 bf16 lanes of one vpermi2w:
+   *
+   *   values  per unit a 64-entry table (the two vpermi2w sources) holds
+   *           4 rows x 16 slots {+mag0, -mag0, +mag1, -mag1, ..., +mag7, -mag7}
+   *           (slot = 2*code + sign, entry = 16*row + slot), so one vpermi2w
+   *           both selects the magnitude and applies the sign.
+   *   codes   `grid_byte >> 3` is the 0..7 magnitude index of the alphabet
+   *           {4, 12, 20, ..., 62}; *2 + sign is the slot inside the row.
+   *   signs   vpmultishiftqb pulls sign bit 2p+t out of the 4-byte sign group
+   *           of the unit (bit 8m + 2p + t) -> 0/1 byte per value.
+   *   layout  vpermb transposes the 4 rows' 8 grid bytes straight into the
+   *           VNNI pair order (byte 8p + 2m + t = grid byte 8m + 2p + t), i.e.
+   *           dword 4p + m holds the k pair of row m, so each unit produces
+   *           four 16-byte pieces that land at out + (4l+p)*32 + 4*jg.
+   *
+   * The magnitudes are the same three fp32 operations (d*(0.5+sc)*0.5 then
+   * *mag[c]) and the same RNE bf16 conversion as the scalar path, and the sign
+   * is the same bf16 sign-bit XOR, hence bit-identical output.
+   */
+  static inline void decode_group_fast(const uint8_t* chunks, const uint16_t* scales, ggml_bf16_t* out) {
+#if defined(__AVX512VBMI__) && defined(__AVX512BW__) && defined(__AVX512BF16__)
+    const __m512i z0 = _mm512_loadu_si512(reinterpret_cast<const void*>(chunks));
+    const __m512i z1 = _mm512_loadu_si512(reinterpret_cast<const void*>(chunks + 64));
+    const __m512i z2 = _mm512_loadu_si512(reinterpret_cast<const void*>(chunks + 128));
+    // The 16 aux dwords (4 B of scales_and_signs per row) sit 12 B apart; two
+    // vpermb gather them out of the three 64 B halves.
+    const __m512i aux_lo =
+        _mm512_permutex2var_epi8(z0, _mm512_load_si512(reinterpret_cast<const void*>(kIq3AuxIdxLo)), z1);
+    const __m512i aux =
+        _mm512_permutex2var_epi8(aux_lo, _mm512_load_si512(reinterpret_cast<const void*>(kIq3AuxIdxHi)), z2);
+
+    // --- per-row block scale, same three fp32 ops as the scalar path --------
+    const __m512 d = _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(scales)));
+    const __m512i sc = _mm512_srli_epi32(aux, 28);
+    const __m512 base = _mm512_mul_ps(
+        _mm512_mul_ps(d, _mm512_add_ps(_mm512_cvtepi32_ps(sc), _mm512_set1_ps(0.5f))), _mm512_set1_ps(0.5f));
+    const __m512 mags = _mm512_load_ps(kIq3Mag32);
+    const __m512i sgnmask = _mm512_set1_epi16(static_cast<short>(0x8000));
+    const __m512i row_lane = _mm512_load_si512(reinterpret_cast<const void*>(kIq3RowLane));
+    const __m512i tbl_lo_idx = _mm512_load_si512(reinterpret_cast<const void*>(kIq3TblLo));
+    const __m512i tbl_hi_idx = _mm512_load_si512(reinterpret_cast<const void*>(kIq3TblHi));
+
+    // --- per-l sign bytes (4 x 7-bit codes -> 8 sign bits per row) -----------
+    const __m512i signs_lo = _mm512_load_si512(reinterpret_cast<const void*>(kIq2xsSigns));
+    const __m512i signs_hi = _mm512_load_si512(reinterpret_cast<const void*>(kIq2xsSigns + 64));
+    __m256i sgn_bytes[4];
+#pragma GCC unroll 4
+    for (int l = 0; l < 4; ++l) {
+      const __m512i codes = _mm512_and_si512(_mm512_srli_epi32(aux, 7 * l), _mm512_set1_epi32(127));
+      sgn_bytes[l] = _mm512_castsi512_si256(
+          _mm512_permutex2var_epi8(signs_lo, _mm512_zextsi128_si512(_mm512_cvtepi32_epi8(codes)), signs_hi));
+    }
+
+    const __m256i pair_idx = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(kIq2PairIdx));
+    const __m256i row_bias = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(kIq3RowBias));
+    const __m256i seven = _mm256_set1_epi8(7);
+    const __m256i one = _mm256_set1_epi8(1);
+
+#pragma GCC unroll 4
+    for (int jg = 0; jg < 4; ++jg) {
+      // --- this 4-row group's value table (the 2 vpermi2w sources) ---------
+      const __m512i r0 = _mm512_add_epi32(row_lane, _mm512_set1_epi32(4 * jg));
+      const __m512i r1 = _mm512_add_epi32(r0, _mm512_set1_epi32(2));
+      const __m256i m0 = reinterpret_cast<__m256i>(
+          _mm512_cvtneps_pbh(_mm512_mul_ps(_mm512_permutexvar_ps(r0, base), mags)));
+      const __m256i m1 = reinterpret_cast<__m256i>(
+          _mm512_cvtneps_pbh(_mm512_mul_ps(_mm512_permutexvar_ps(r1, base), mags)));
+      const __m512i pos = _mm512_inserti64x4(_mm512_castsi256_si512(m0), m1, 1);
+      const __m512i neg = _mm512_xor_si512(pos, sgnmask);
+      const __m512i tbl_lo = _mm512_permutex2var_epi16(pos, tbl_lo_idx, neg);
+      const __m512i tbl_hi = _mm512_permutex2var_epi16(pos, tbl_hi_idx, neg);
+
+      const uint8_t* q0 = chunks + 48 * jg;
+      const uint8_t* q1 = q0 + 12;
+      const uint8_t* q2 = q0 + 24;
+      const uint8_t* q3 = q0 + 36;
+#pragma GCC unroll 4
+      for (int l = 0; l < 4; ++l) {
+        // 4 rows x 2 iq3xxs_grid entries = 8 lookups, packed as 8 B per row.
+        const __m256i g = _mm256_set_epi32(
+            static_cast<int>(kIq3xxsGrid[q3[2 * l + 1]]), static_cast<int>(kIq3xxsGrid[q3[2 * l]]),
+            static_cast<int>(kIq3xxsGrid[q2[2 * l + 1]]), static_cast<int>(kIq3xxsGrid[q2[2 * l]]),
+            static_cast<int>(kIq3xxsGrid[q1[2 * l + 1]]), static_cast<int>(kIq3xxsGrid[q1[2 * l]]),
+            static_cast<int>(kIq3xxsGrid[q0[2 * l + 1]]), static_cast<int>(kIq3xxsGrid[q0[2 * l]]));
+        // ... transposed to the VNNI pair order (same lane map as IQ2_XXS) ...
+        const __m256i grid = _mm256_permutexvar_epi8(pair_idx, g);
+        // ... the unit's sign group broadcast to every qword of the shift src ...
+        const __m256i sb = _mm256_permutexvar_epi8(
+            _mm256_loadu_si256(reinterpret_cast<const __m256i*>(kIq2SbIdx[jg])), sgn_bytes[l]);
+        const __m256i sign = _mm256_and_si256(_mm256_multishift_epi64_epi8(pair_idx, sb), one);
+        // grid byte >> 3 is the 0..7 magnitude index of the {4+8c} alphabet.
+        const __m256i code = _mm256_and_si256(_mm256_srli_epi16(grid, 3), seven);
+        const __m256i slot =
+            _mm256_add_epi8(_mm256_add_epi8(_mm256_slli_epi16(code, 1), sign), row_bias);
+        const __m512i v = _mm512_permutex2var_epi16(tbl_lo, _mm512_cvtepu8_epi16(slot), tbl_hi);
+        // 4 dwords per unit = 8 bf16 values at row-group jg (rows 4jg..4jg+3)
+        ggml_bf16_t* dst = out + (4 * l) * 32 + 8 * jg;
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst), _mm512_castsi512_si128(v));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + 32), _mm512_extracti32x4_epi32(v, 1));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + 64), _mm512_extracti32x4_epi32(v, 2));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + 96), _mm512_extracti32x4_epi32(v, 3));
+      }
+    }
+#else
+    decode_group(chunks, scales, out);
+#endif
+  }
+
+  /// DEC 0 = scalar reference, DEC 1 = vectorised (bit-identical).
+  template <int DEC>
+  static inline void decode_group_sel(const uint8_t* chunks, const uint16_t* scales, ggml_bf16_t* out) {
+    if constexpr (DEC == 0) {
+      decode_group(chunks, scales, out);
+    } else {
+      decode_group_fast(chunks, scales, out);
+    }
+  }
+};
+
+// ---------------------------------------------------------------------------
+// Remaining P1b2 decoder slots.  Same policy interface as Iq2XxsDecoder /
+// Iq3XxsDecoder; intentionally left incomplete so that instantiating one is a
+// compile-time error instead of a wrong result.  On-disk geometry for reference:
+//   IQ2_XS  : 74 B / 256 values, 9-bit grid + 7-bit sign, two 4-bit sc per 32 values
+//   IQ2_S   : 82 B / 256 values, 10-bit grid + 8-bit signs, one 4-bit sc/32
+//   IQ3_S   : 110 B / 256 values, 4x8 grid + 8-bit signs, 4-bit sc/32
+//   MXFP4   : 8.5 B / 32 values (E2M1 nibbles + one UE8M0 code), reusable as a
+//             template-parity check against amx_fp4_amx_kernel.hpp
+// ---------------------------------------------------------------------------
+// ===========================================================================
+// P1b2b decoders: IQ2_XS, IQ2_S, IQ3_S and GGUF MXFP4.
+//
+// Every policy below keeps the interface frozen by P1a (§7 of P1A_REPORT.md):
+// kBlockValues/kBlockBytes/kGroupsPerBlock/kRawGroupBytes/kGroupBytes/
+// kScaleBlockValues/kScaleBytes/raw_group_offset/read_scale/pack_group/
+// decode_group(+_fast/_sel).  decode_group() writes the same 1 KB VNNI staging
+// tile as the IQ2_XXS/IQ3_XXS decoders:
+//
+//   out[kp*32 + 2*j + t] = value(row j, k = 2*kp + t)        (bf16)
+//
+// BufferB keeps the packed 32-value group row-major (`16 rows x kRawGroupBytes`)
+// followed by the fp16 super-block scale `d` per 256 values, exactly as IQ2_XXS
+// and IQ3_XXS do.  Packed residency per 256 values:
+//
+//   IQ2_XS   2 + 8*9  =  74 B  (= raw 74,  +0.0%)
+//   IQ2_S    2 + 8*10 =  82 B  (= raw 82,  +0.0%)
+//   IQ3_S    2 + 8*14 = 114 B  (  raw 110, +3.6%)  -- the 4-bit IQ3_S sub-scale
+//             is expanded to one byte per 32-value group inside the packed group
+//             (a packed group can only be written per row, so the nibble pair of
+//             one raw scale byte cannot be split across its two groups)
+//   MXFP4    16*16 + 16*1 = 272 B (raw 17*16 = 272, +0.0%) -- nibbles in `b`,
+//             UE8M0 codes in `d` (one byte per 32-value group, no fp16 d exists)
+// ===========================================================================
+
+/**
+ * IQ2_XS (GGML_TYPE_IQ2_XS): 74 B / 256 values = fp16 d + 64 B qs + 8 B scales.
+ *
+ * qs holds 32 little-endian uint16; word l of 32-value group g carries the
+ * 9-bit iq2xs_grid index in bits 0-8 and a 7-bit ksigns_iq2xs sign code in bits
+ * 9-15.  scales[g] holds the two 4-bit sub-scales (low nibble -> l = 0,1, high
+ * nibble -> l = 2,3):
+ *
+ *   y[8*l + j] = d * (0.5 + sc_nib) * 0.25 * iq2xs_grid[idx_l][j] * (+-1)
+ *
+ * iq2xs_grid's alphabet is again {8, 25, 43}, so the same 3-entry per-row bf16
+ * LUT (and the same `grid_byte & 3` slot code) as IQ2_XXS decodes the values.
+ */
+struct Iq2XsDecoder {
+  static constexpr int kBlockValues = 256;  // GGML QK_K
+  static constexpr int kBlockBytes = 74;    // fp16 d + 64 B qs + 8 B scales
+  static constexpr int kGroupsPerBlock = kBlockValues / 32;  // 8 sub-blocks
+  static constexpr int kRawGroupBytes = 9;                   // 8 B qs + 1 B scales
+  static constexpr int kGroupBytes = 16 * kRawGroupBytes;    // packed 16-row chunk block
+  static constexpr int kScaleBlockValues = 256;              // one fp16 d
+  static constexpr int kScaleBytes = 2;
+
+  static const char* name() { return "IQ2_XS"; }
+
+  /// Byte offset of group `k_group`'s 4 uint16 inside one raw GGUF row.
+  static constexpr size_t raw_group_offset(int k_group) {
+    return static_cast<size_t>(k_group / kGroupsPerBlock) * kBlockBytes + 2 +
+           static_cast<size_t>(k_group % kGroupsPerBlock) * 8;
+  }
+
+  /// Byte offset of group `k_group`'s sub-scale byte (the last 8 B of the block).
+  static constexpr size_t raw_scale_byte_offset(int k_group) {
+    return static_cast<size_t>(k_group / kGroupsPerBlock) * kBlockBytes + (kBlockBytes - 8) +
+           static_cast<size_t>(k_group % kGroupsPerBlock);
+  }
+
+  static inline void read_scale(uint8_t* dst, const uint8_t* row, int k_block) {
+    std::memcpy(dst, row + static_cast<size_t>(k_block) * kBlockBytes, kScaleBytes);
+  }
+
+  static inline void pack_group(uint8_t* dst, const uint8_t* row, int k_group) {
+    std::memcpy(dst, row + raw_group_offset(k_group), 8);
+    dst[8] = row[raw_scale_byte_offset(k_group)];
+  }
+
+  /**
+   * Scalar reference decode of one (16-row block, 32-value group) into the 1 KB
+   * VNNI staging tile.  `chunks` = 16 rows x 9 B (8 B qs + 1 B scales),
+   * `scales` = 16 fp16 d of the 256-value block containing this group.
+   */
+  static inline void decode_group(const uint8_t* chunks, const uint16_t* scales, ggml_bf16_t* out) {
+    for (int j = 0; j < 16; ++j) {
+      const uint8_t* q = chunks + kRawGroupBytes * j;
+      const uint8_t sc = q[8];
+      const float d = iq_fp16_to_fp32(scales[j]);
+      // d * (0.5 + sc) * 0.25, left-to-right exactly like ggml
+      // (0.5 and 0.25 are exact rescalings, so this is one fp32 rounding).
+      const float db0 = d * (0.5f + static_cast<float>(sc & 0x0F)) * 0.25f;
+      const float db1 = d * (0.5f + static_cast<float>(sc >> 4)) * 0.25f;
+      uint16_t lut[2][3];
+#pragma GCC unroll 3
+      for (int m = 0; m < 3; ++m) {
+        const float mag = (m == 0) ? 8.0f : (m == 1) ? 25.0f : 43.0f;
+        lut[0][m] = GGML_FP32_TO_BF16(db0 * mag).bits;
+        lut[1][m] = GGML_FP32_TO_BF16(db1 * mag).bits;
+      }
+#pragma GCC unroll 4
+      for (int l = 0; l < 4; ++l) {
+        uint16_t w;
+        std::memcpy(&w, q + 2 * l, sizeof(w));
+        const uint64_t grid = kIq2xsGrid[w & 511u];
+        const uint8_t signs = kIq2xsSigns[w >> 9];
+        const uint16_t* luts = lut[l >> 1];
+#pragma GCC unroll 4
+        for (int p = 0; p < 4; ++p) {
+          const int kp = l * 4 + p;
+          const int jj = 2 * p;
+          const uint32_t s0 = static_cast<uint32_t>((signs >> jj) & 1u) << 15;
+          const uint32_t s1 = static_cast<uint32_t>((signs >> (jj + 1)) & 1u) << 15;
+          const uint32_t v0 = luts[kIq2GridByteLut.idx[(grid >> (8 * jj)) & 0xFFu]] ^ s0;
+          const uint32_t v1 = luts[kIq2GridByteLut.idx[(grid >> (8 * jj + 8)) & 0xFFu]] ^ s1;
+          const uint32_t pair = v0 | (v1 << 16);
+          std::memcpy(out + kp * 32 + 2 * j, &pair, sizeof(pair));
+        }
+      }
+    }
+  }
+
+  /**
+   * Vectorised IQ2_XS decode (AVX512-VBMI + BW + BF16); same output tile,
+   * bit-identical values.
+   *
+   * Same skeleton as Iq2XxsDecoder::decode_group_fast (see the long comment
+   * there): a 4-row "unit" is 4 rows x 8 grid values = the 32 bf16 lanes of one
+   * vpermw, the grid bytes are transposed into VNNI pair order by one vpermb,
+   * the signs are applied inside the vpermw through the 8-slots-per-row value
+   * table and `grid_byte & 3` is the {8,25,43} magnitude code.
+   *
+   * IQ2_XS differs from IQ2_XXS in two places: a group carries one uint16 per l
+   * (9-bit grid index + 7-bit sign code, instead of a 1 B index plus a shared
+   * 4-byte sign/scale word), and the sub-scale is a 4-bit nibble of its own byte
+   * with a separate multiplier for l < 2 and l >= 2.  So the decoder builds two
+   * value tables per 4-row group (low and high nibble) and looks up
+   * ksigns_iq2xs once per row per l.
+   */
+  static inline void decode_group_fast(const uint8_t* chunks, const uint16_t* scales, ggml_bf16_t* out) {
+#if defined(__AVX512VBMI__) && defined(__AVX512BW__) && defined(__AVX512BF16__)
+    alignas(64) uint8_t scb[16];
+#pragma GCC unroll 16
+    for (int j = 0; j < 16; ++j) scb[j] = chunks[kRawGroupBytes * j + 8];
+    const __m512 d = _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(scales)));
+    const __m512i sc = _mm512_cvtepu8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(scb)));
+    const __m512 half = _mm512_set1_ps(0.5f);
+    const __m512 qtr = _mm512_set1_ps(0.25f);
+    const __m512 base_lo = _mm512_mul_ps(
+        _mm512_mul_ps(d, _mm512_add_ps(_mm512_cvtepi32_ps(_mm512_and_si512(sc, _mm512_set1_epi32(0x0F))), half)),
+        qtr);
+    const __m512 base_hi = _mm512_mul_ps(
+        _mm512_mul_ps(d, _mm512_add_ps(_mm512_cvtepi32_ps(_mm512_srli_epi32(sc, 4)), half)), qtr);
+
+    // Per-row bf16 magnitudes for both nibble halves: 3 values x 2 signs x 16 rows.
+    const __m256i sgn = _mm256_set1_epi16(static_cast<short>(0x8000));
+    __m512i P[2][3];
+    __m512i N[2][3];
+    for (int h = 0; h < 2; ++h) {
+      const __m512 base = (h == 0) ? base_lo : base_hi;
+      for (int m = 0; m < 3; ++m) {
+        const float mag = (m == 0) ? 8.0f : (m == 1) ? 25.0f : 43.0f;
+        const __m256i p = reinterpret_cast<__m256i>(_mm512_cvtneps_pbh(_mm512_mul_ps(base, _mm512_set1_ps(mag))));
+        P[h][m] = _mm512_zextsi256_si512(p);
+        N[h][m] = _mm512_zextsi256_si512(_mm256_xor_si256(p, sgn));
+      }
+    }
+
+    const __m512i tbl_idx = _mm512_load_si512(reinterpret_cast<const void*>(kIq2TblIdx));
+    const __m256i pair_idx = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(kIq2PairIdx));
+    const __m256i row_bias = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(kIq2LocalRow));
+    const __m256i three8 = _mm256_set1_epi8(3);
+    const __m256i one8 = _mm256_set1_epi8(1);
+
+#pragma GCC unroll 4
+    for (int jg = 0; jg < 4; ++jg) {
+      // --- this 4-row group's two value tables (low / high scale nibble) -----
+      alignas(64) __m512i tbl[2];
+#pragma GCC unroll 2
+      for (int h = 0; h < 2; ++h) {
+        const __m512i idx = _mm512_add_epi16(tbl_idx, _mm512_set1_epi16(static_cast<short>(4 * jg)));
+        const __m512i t8 = _mm512_permutex2var_epi16(P[h][0], idx, N[h][0]);
+        const __m512i t25 = _mm512_permutex2var_epi16(P[h][1], idx, N[h][1]);
+        const __m512i t43 = _mm512_permutex2var_epi16(P[h][2], idx, N[h][2]);
+        tbl[h] = _mm512_mask_mov_epi16(_mm512_mask_mov_epi16(t8, 0x0C0C0C0Cu, t25), 0xC0C0C0C0u, t43);
+      }
+
+      const uint8_t* q0 = chunks + kRawGroupBytes * 4 * jg;
+      const uint8_t* q1 = q0 + kRawGroupBytes;
+      const uint8_t* q2 = q0 + 2 * kRawGroupBytes;
+      const uint8_t* q3 = q0 + 3 * kRawGroupBytes;
+#pragma GCC unroll 4
+      for (int l = 0; l < 4; ++l) {
+        uint16_t w0, w1, w2, w3;
+        std::memcpy(&w0, q0 + 2 * l, 2);
+        std::memcpy(&w1, q1 + 2 * l, 2);
+        std::memcpy(&w2, q2 + 2 * l, 2);
+        std::memcpy(&w3, q3 + 2 * l, 2);
+        const __m256i g = _mm256_set_epi64x(
+            static_cast<long long>(kIq2xsGrid[w3 & 511u]), static_cast<long long>(kIq2xsGrid[w2 & 511u]),
+            static_cast<long long>(kIq2xsGrid[w1 & 511u]), static_cast<long long>(kIq2xsGrid[w0 & 511u]));
+        const __m256i grid = _mm256_permutexvar_epi8(pair_idx, g);
+        // 4 x 7-bit sign code -> 4 x 8 sign bits, one byte per row of the unit.
+        const uint32_t sbv = static_cast<uint32_t>(kIq2xsSigns[w0 >> 9]) |
+                             (static_cast<uint32_t>(kIq2xsSigns[w1 >> 9]) << 8) |
+                             (static_cast<uint32_t>(kIq2xsSigns[w2 >> 9]) << 16) |
+                             (static_cast<uint32_t>(kIq2xsSigns[w3 >> 9]) << 24);
+        const __m256i sb = _mm256_set1_epi32(static_cast<int>(sbv));
+        const __m256i sign = _mm256_and_si256(_mm256_multishift_epi64_epi8(pair_idx, sb), one8);
+        const __m256i code2 = _mm256_slli_epi16(_mm256_and_si256(grid, three8), 1);
+        const __m256i slot = _mm256_add_epi8(_mm256_or_si256(code2, sign), row_bias);
+        const __m512i v = _mm512_permutexvar_epi16(_mm512_cvtepu8_epi16(slot), tbl[l >> 1]);
+        ggml_bf16_t* dst = out + (4 * l) * 32 + 8 * jg;
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst), _mm512_castsi512_si128(v));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + 32), _mm512_extracti32x4_epi32(v, 1));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + 64), _mm512_extracti32x4_epi32(v, 2));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + 96), _mm512_extracti32x4_epi32(v, 3));
+      }
+    }
+#else
+    decode_group(chunks, scales, out);
+#endif
+  }
+
+  /// DEC 0 = scalar reference, DEC 1 = vectorised (bit-identical).
+  template <int DEC>
+  static inline void decode_group_sel(const uint8_t* chunks, const uint16_t* scales, ggml_bf16_t* out) {
+    if constexpr (DEC == 0) {
+      decode_group(chunks, scales, out);
+    } else {
+      decode_group_fast(chunks, scales, out);
+    }
+  }
+};
+
+/**
+ * IQ2_S (GGML_TYPE_IQ2_S): 82 B / 256 values = fp16 d + 64 B qs + 8 B qh + 8 B
+ * scales.
+ *
+ * Within a 32-value group g, qs + 4*g holds the 4 low index bytes (one per l),
+ * qh[g] the 2 high index bits of each l (bits 2l, 2l+1), qs + 32 + 4*g the 4
+ * sign bytes (one 8-bit mask per l) and scales[g] the two 4-bit sub-scales.
+ *
+ *   y[8*l + j] = d * (0.5 + sc_nib) * 0.25
+ *                * iq2s_grid[qs[l] | ((qh[g] >> 2l & 3) << 8)][j] * (+-1)
+ *
+ * iq2s_grid is 1024 entries of 8 B with the same {8, 25, 43} alphabet.
+ *
+ * Packed group (10 B per row): 4 B index + 1 B qh + 4 B signs + 1 B scales, so
+ * 2 + 8*10 = 82 B per 256 values == the raw block.
+ */
+struct Iq2SDecoder {
+  static constexpr int kBlockValues = 256;
+  static constexpr int kBlockBytes = 82;  // fp16 d + qs 64 + qh 8 + scales 8
+  static constexpr int kGroupsPerBlock = kBlockValues / 32;
+  static constexpr int kRawGroupBytes = 10;
+  static constexpr int kGroupBytes = 16 * kRawGroupBytes;
+  static constexpr int kScaleBlockValues = 256;
+  static constexpr int kScaleBytes = 2;
+
+  static const char* name() { return "IQ2_S"; }
+
+  static constexpr size_t raw_group_offset(int k_group) {
+    return static_cast<size_t>(k_group / kGroupsPerBlock) * kBlockBytes + 2 +
+           static_cast<size_t>(k_group % kGroupsPerBlock) * 4;
+  }
+  /// signs = qs + QK_K/8 (32 B into the 64 B qs field).
+  static constexpr size_t raw_sign_offset(int k_group) {
+    return static_cast<size_t>(k_group / kGroupsPerBlock) * kBlockBytes + 2 + 32 +
+           static_cast<size_t>(k_group % kGroupsPerBlock) * 4;
+  }
+  /// qh follows qs (block + 2 + 64).
+  static constexpr size_t raw_qh_offset(int k_group) {
+    return static_cast<size_t>(k_group / kGroupsPerBlock) * kBlockBytes + 2 + 64 +
+           static_cast<size_t>(k_group % kGroupsPerBlock);
+  }
+  /// scales follow qh (block + 2 + 64 + 8).
+  static constexpr size_t raw_scale_byte_offset(int k_group) {
+    return static_cast<size_t>(k_group / kGroupsPerBlock) * kBlockBytes + 2 + 64 + 8 +
+           static_cast<size_t>(k_group % kGroupsPerBlock);
+  }
+
+  static inline void read_scale(uint8_t* dst, const uint8_t* row, int k_block) {
+    std::memcpy(dst, row + static_cast<size_t>(k_block) * kBlockBytes, kScaleBytes);
+  }
+
+  static inline void pack_group(uint8_t* dst, const uint8_t* row, int k_group) {
+    std::memcpy(dst, row + raw_group_offset(k_group), 4);
+    dst[4] = row[raw_qh_offset(k_group)];
+    std::memcpy(dst + 5, row + raw_sign_offset(k_group), 4);
+    dst[9] = row[raw_scale_byte_offset(k_group)];
+  }
+
+  static inline void decode_group(const uint8_t* chunks, const uint16_t* scales, ggml_bf16_t* out) {
+    for (int j = 0; j < 16; ++j) {
+      const uint8_t* q = chunks + kRawGroupBytes * j;
+      const int qh = q[4];
+      const uint8_t sc = q[9];
+      const float d = iq_fp16_to_fp32(scales[j]);
+      const float db0 = d * (0.5f + static_cast<float>(sc & 0x0F)) * 0.25f;
+      const float db1 = d * (0.5f + static_cast<float>(sc >> 4)) * 0.25f;
+      uint16_t lut[2][3];
+#pragma GCC unroll 3
+      for (int m = 0; m < 3; ++m) {
+        const float mag = (m == 0) ? 8.0f : (m == 1) ? 25.0f : 43.0f;
+        lut[0][m] = GGML_FP32_TO_BF16(db0 * mag).bits;
+        lut[1][m] = GGML_FP32_TO_BF16(db1 * mag).bits;
+      }
+#pragma GCC unroll 4
+      for (int l = 0; l < 4; ++l) {
+        const int gi = static_cast<int>(q[l]) | (((qh >> (2 * l)) & 3) << 8);
+        const uint64_t grid = kIq2sGrid[gi];
+        const uint8_t signs = q[5 + l];
+        const uint16_t* luts = lut[l >> 1];
+#pragma GCC unroll 4
+        for (int p = 0; p < 4; ++p) {
+          const int kp = l * 4 + p;
+          const int jj = 2 * p;
+          const uint32_t s0 = static_cast<uint32_t>((signs >> jj) & 1u) << 15;
+          const uint32_t s1 = static_cast<uint32_t>((signs >> (jj + 1)) & 1u) << 15;
+          const uint32_t v0 = luts[kIq2GridByteLut.idx[(grid >> (8 * jj)) & 0xFFu]] ^ s0;
+          const uint32_t v1 = luts[kIq2GridByteLut.idx[(grid >> (8 * jj + 8)) & 0xFFu]] ^ s1;
+          const uint32_t pair = v0 | (v1 << 16);
+          std::memcpy(out + kp * 32 + 2 * j, &pair, sizeof(pair));
+        }
+      }
+    }
+  }
+
+  /**
+   * Vectorised IQ2_S decode; same skeleton and value tables as
+   * Iq2XsDecoder::decode_group_fast.  IQ2_S stores the grid index split in two
+   * places (8 low bits in qs, 2 high bits in qh) and the sign mask as a byte per
+   * l, so the only differences are the per-row index assembly (4 byte loads and
+   * 4 qh bytes per 4-row group) and the sign bytes coming straight from the
+   * packed group instead of through ksigns_iq2xs.
+   */
+  static inline void decode_group_fast(const uint8_t* chunks, const uint16_t* scales, ggml_bf16_t* out) {
+#if defined(__AVX512VBMI__) && defined(__AVX512BW__) && defined(__AVX512BF16__)
+    alignas(64) uint8_t scb[16];
+#pragma GCC unroll 16
+    for (int j = 0; j < 16; ++j) scb[j] = chunks[kRawGroupBytes * j + 9];
+    const __m512 d = _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(scales)));
+    const __m512i sc = _mm512_cvtepu8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(scb)));
+    const __m512 half = _mm512_set1_ps(0.5f);
+    const __m512 qtr = _mm512_set1_ps(0.25f);
+    const __m512 base_lo = _mm512_mul_ps(
+        _mm512_mul_ps(d, _mm512_add_ps(_mm512_cvtepi32_ps(_mm512_and_si512(sc, _mm512_set1_epi32(0x0F))), half)),
+        qtr);
+    const __m512 base_hi = _mm512_mul_ps(
+        _mm512_mul_ps(d, _mm512_add_ps(_mm512_cvtepi32_ps(_mm512_srli_epi32(sc, 4)), half)), qtr);
+
+    const __m256i sgn = _mm256_set1_epi16(static_cast<short>(0x8000));
+    __m512i P[2][3];
+    __m512i N[2][3];
+    for (int h = 0; h < 2; ++h) {
+      const __m512 base = (h == 0) ? base_lo : base_hi;
+      for (int m = 0; m < 3; ++m) {
+        const float mag = (m == 0) ? 8.0f : (m == 1) ? 25.0f : 43.0f;
+        const __m256i p = reinterpret_cast<__m256i>(_mm512_cvtneps_pbh(_mm512_mul_ps(base, _mm512_set1_ps(mag))));
+        P[h][m] = _mm512_zextsi256_si512(p);
+        N[h][m] = _mm512_zextsi256_si512(_mm256_xor_si256(p, sgn));
+      }
+    }
+
+    const __m512i tbl_idx = _mm512_load_si512(reinterpret_cast<const void*>(kIq2TblIdx));
+    const __m256i pair_idx = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(kIq2PairIdx));
+    const __m256i row_bias = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(kIq2LocalRow));
+    const __m256i three8 = _mm256_set1_epi8(3);
+    const __m256i one8 = _mm256_set1_epi8(1);
+
+#pragma GCC unroll 4
+    for (int jg = 0; jg < 4; ++jg) {
+      alignas(64) __m512i tbl[2];
+#pragma GCC unroll 2
+      for (int h = 0; h < 2; ++h) {
+        const __m512i idx = _mm512_add_epi16(tbl_idx, _mm512_set1_epi16(static_cast<short>(4 * jg)));
+        const __m512i t8 = _mm512_permutex2var_epi16(P[h][0], idx, N[h][0]);
+        const __m512i t25 = _mm512_permutex2var_epi16(P[h][1], idx, N[h][1]);
+        const __m512i t43 = _mm512_permutex2var_epi16(P[h][2], idx, N[h][2]);
+        tbl[h] = _mm512_mask_mov_epi16(_mm512_mask_mov_epi16(t8, 0x0C0C0C0Cu, t25), 0xC0C0C0C0u, t43);
+      }
+
+      const uint8_t* q0 = chunks + kRawGroupBytes * 4 * jg;
+      const uint8_t* q1 = q0 + kRawGroupBytes;
+      const uint8_t* q2 = q0 + 2 * kRawGroupBytes;
+      const uint8_t* q3 = q0 + 3 * kRawGroupBytes;
+      // The two high index bits and the sign masks of the 4 rows, one byte each.
+      const int qh0 = q0[4], qh1 = q1[4], qh2 = q2[4], qh3 = q3[4];
+      const uint32_t sg0 = static_cast<uint32_t>(q0[5]) | (static_cast<uint32_t>(q0[6]) << 8) |
+                           (static_cast<uint32_t>(q0[7]) << 16) | (static_cast<uint32_t>(q0[8]) << 24);
+      const uint32_t sg1 = static_cast<uint32_t>(q1[5]) | (static_cast<uint32_t>(q1[6]) << 8) |
+                           (static_cast<uint32_t>(q1[7]) << 16) | (static_cast<uint32_t>(q1[8]) << 24);
+      const uint32_t sg2 = static_cast<uint32_t>(q2[5]) | (static_cast<uint32_t>(q2[6]) << 8) |
+                           (static_cast<uint32_t>(q2[7]) << 16) | (static_cast<uint32_t>(q2[8]) << 24);
+      const uint32_t sg3 = static_cast<uint32_t>(q3[5]) | (static_cast<uint32_t>(q3[6]) << 8) |
+                           (static_cast<uint32_t>(q3[7]) << 16) | (static_cast<uint32_t>(q3[8]) << 24);
+#pragma GCC unroll 4
+      for (int l = 0; l < 4; ++l) {
+        const int sh = 2 * l;
+        const int i0 = static_cast<int>(q0[l]) | (((qh0 >> sh) & 3) << 8);
+        const int i1 = static_cast<int>(q1[l]) | (((qh1 >> sh) & 3) << 8);
+        const int i2 = static_cast<int>(q2[l]) | (((qh2 >> sh) & 3) << 8);
+        const int i3 = static_cast<int>(q3[l]) | (((qh3 >> sh) & 3) << 8);
+        const __m256i g = _mm256_set_epi64x(static_cast<long long>(kIq2sGrid[i3]),
+                                            static_cast<long long>(kIq2sGrid[i2]),
+                                            static_cast<long long>(kIq2sGrid[i1]),
+                                            static_cast<long long>(kIq2sGrid[i0]));
+        const __m256i grid = _mm256_permutexvar_epi8(pair_idx, g);
+        const uint32_t sbv = ((sg0 >> (8 * l)) & 0xFFu) | (((sg1 >> (8 * l)) & 0xFFu) << 8) |
+                             (((sg2 >> (8 * l)) & 0xFFu) << 16) | (((sg3 >> (8 * l)) & 0xFFu) << 24);
+        const __m256i sb = _mm256_set1_epi32(static_cast<int>(sbv));
+        const __m256i sign = _mm256_and_si256(_mm256_multishift_epi64_epi8(pair_idx, sb), one8);
+        const __m256i code2 = _mm256_slli_epi16(_mm256_and_si256(grid, three8), 1);
+        const __m256i slot = _mm256_add_epi8(_mm256_or_si256(code2, sign), row_bias);
+        const __m512i v = _mm512_permutexvar_epi16(_mm512_cvtepu8_epi16(slot), tbl[l >> 1]);
+        ggml_bf16_t* dst = out + (4 * l) * 32 + 8 * jg;
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst), _mm512_castsi512_si128(v));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + 32), _mm512_extracti32x4_epi32(v, 1));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + 64), _mm512_extracti32x4_epi32(v, 2));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + 96), _mm512_extracti32x4_epi32(v, 3));
+      }
+    }
+#else
+    decode_group(chunks, scales, out);
+#endif
+  }
+
+  /// DEC 0 = scalar reference, DEC 1 = vectorised (bit-identical).
+  template <int DEC>
+  static inline void decode_group_sel(const uint8_t* chunks, const uint16_t* scales, ggml_bf16_t* out) {
+    if constexpr (DEC == 0) {
+      decode_group(chunks, scales, out);
+    } else {
+      decode_group_fast(chunks, scales, out);
+    }
+  }
+};
+
+/**
+ * IQ3_S (GGML_TYPE_IQ3_S): 110 B / 256 values = fp16 d + 64 B qs + 8 B qh +
+ * 32 B signs + 4 B scales.
+ *
+ * Per 32-value group g the raw block holds, in three disjoint places,
+ *   qs  + 8*g .. +8   : 8 x iq3s_grid index low byte (2 per l)
+ *   qh  + g           : the 9th (high) index bit of each of the 8 indices
+ *                       (bit 2l -> first entry of l, bit 2l+1 -> second)
+ *   signs + 4*g .. +4 : one 8-bit sign mask per l
+ *   scales[g/2]       : 4-bit sub-scale, low nibble for even g, high for odd g
+ * and dequantises with a 4x larger scale than IQ3_XXS (iq3s_grid's alphabet is
+ * {1, 3, 5, ..., 15}):
+ *
+ *   y[8*l + 0..3] = d * (1 + 2*sc) * iq3s_grid[idx1_l][0..3] * sign[0..3]
+ *   y[8*l + 4..7] = d * (1 + 2*sc) * iq3s_grid[idx2_l][0..3] * sign[4..7]
+ *
+ * Packed group (14 B per row): 8 B qs + 1 B qh + 1 B sub-scale (nibble expanded
+ * to a byte) + 4 B signs.  The expansion is what makes 2 + 8*14 = 114 B per 256
+ * values instead of 110 (+3.6%): a packed group is written per row, so the two
+ * nibbles of one raw scale byte cannot be split across the two 32-value groups
+ * they cover.  `d` keeps the fp16 super-block scale (one per 256 values).
+ */
+struct Iq3SDecoder {
+  static constexpr int kBlockValues = 256;
+  static constexpr int kBlockBytes = 110;  // fp16 d + qs 64 + qh 8 + signs 32 + scales 4
+  static constexpr int kGroupsPerBlock = kBlockValues / 32;
+  static constexpr int kRawGroupBytes = 14;
+  static constexpr int kGroupBytes = 16 * kRawGroupBytes;
+  static constexpr int kScaleBlockValues = 256;
+  static constexpr int kScaleBytes = 2;
+
+  static const char* name() { return "IQ3_S"; }
+
+  static constexpr size_t raw_group_offset(int k_group) {
+    return static_cast<size_t>(k_group / kGroupsPerBlock) * kBlockBytes + 2 +
+           static_cast<size_t>(k_group % kGroupsPerBlock) * 8;
+  }
+  /// qh follows the 64 B qs field.
+  static constexpr size_t raw_qh_offset(int k_group) {
+    return static_cast<size_t>(k_group / kGroupsPerBlock) * kBlockBytes + 2 + 64 +
+           static_cast<size_t>(k_group % kGroupsPerBlock);
+  }
+  /// signs follow qs + qh (32 B, one mask byte per l).
+  static constexpr size_t raw_sign_offset(int k_group) {
+    return static_cast<size_t>(k_group / kGroupsPerBlock) * kBlockBytes + 2 + 64 + 8 +
+           static_cast<size_t>(k_group % kGroupsPerBlock) * 4;
+  }
+  /// scales are the last IQ3S_N_SCALE (4) bytes of the block.
+  static constexpr size_t raw_scale_byte_offset(int k_group) {
+    return static_cast<size_t>(k_group / kGroupsPerBlock) * kBlockBytes + (kBlockBytes - 4) +
+           static_cast<size_t>(k_group % kGroupsPerBlock) / 2;
+  }
+
+  static inline void read_scale(uint8_t* dst, const uint8_t* row, int k_block) {
+    std::memcpy(dst, row + static_cast<size_t>(k_block) * kBlockBytes, kScaleBytes);
+  }
+
+  static inline void pack_group(uint8_t* dst, const uint8_t* row, int k_group) {
+    std::memcpy(dst, row + raw_group_offset(k_group), 8);
+    dst[8] = row[raw_qh_offset(k_group)];
+    const uint8_t packed = row[raw_scale_byte_offset(k_group)];
+    dst[9] = (k_group & 1) ? static_cast<uint8_t>(packed >> 4) : static_cast<uint8_t>(packed & 0x0F);
+    std::memcpy(dst + 10, row + raw_sign_offset(k_group), 4);
+  }
+
+  static inline void decode_group(const uint8_t* chunks, const uint16_t* scales, ggml_bf16_t* out) {
+    for (int j = 0; j < 16; ++j) {
+      const uint8_t* q = chunks + kRawGroupBytes * j;
+      uint64_t qs;
+      std::memcpy(&qs, q, sizeof(qs));
+      const int qh = q[8];
+      uint32_t sg;
+      std::memcpy(&sg, q + 10, sizeof(sg));
+      // d * (1 + 2*sc): 1 + 2*sc is an exact small integer, then one fp32 multiply,
+      // identical to ggml's `d * (1 + 2*(x[i].scales[ib32/2] & 0xf))`.
+      const float db = iq_fp16_to_fp32(scales[j]) * static_cast<float>(1 + 2 * static_cast<int>(q[9]));
+      uint16_t lut[8];
+#pragma GCC unroll 8
+      for (int c = 0; c < 8; ++c) lut[c] = GGML_FP32_TO_BF16(db * kIq3sMag[c]).bits;
+#pragma GCC unroll 4
+      for (int l = 0; l < 4; ++l) {
+        const int i1 = static_cast<int>((qs >> (16 * l)) & 0xFFu) | (((qh >> (2 * l)) & 1) << 8);
+        const int i2 = static_cast<int>((qs >> (16 * l + 8)) & 0xFFu) | (((qh >> (2 * l + 1)) & 1) << 8);
+        const uint32_t g1 = kIq3sGrid[i1];
+        const uint32_t g2 = kIq3sGrid[i2];
+        const uint8_t signs = static_cast<uint8_t>((sg >> (8 * l)) & 0xFFu);
+#pragma GCC unroll 4
+        for (int p = 0; p < 4; ++p) {
+          const int kp = l * 4 + p;
+          const uint32_t g = (p < 2) ? g1 : g2;
+          const int jj = (p & 1) * 2;
+          const int sbit = 2 * p;
+          const uint32_t s0 = static_cast<uint32_t>((signs >> sbit) & 1u) << 15;
+          const uint32_t s1 = static_cast<uint32_t>((signs >> (sbit + 1)) & 1u) << 15;
+          // iq3s_grid's alphabet is {1, 3, ..., 15} = 2*code + 1 with code = byte >> 1.
+          const uint32_t v0 = lut[((g >> (8 * jj)) >> 1) & 7u] ^ s0;
+          const uint32_t v1 = lut[((g >> (8 * jj + 8)) >> 1) & 7u] ^ s1;
+          const uint32_t pair = v0 | (v1 << 16);
+          std::memcpy(out + kp * 32 + 2 * j, &pair, sizeof(pair));
+        }
+      }
+    }
+  }
+
+  /**
+   * Vectorised IQ3_S decode (AVX512-VBMI + BW + BF16); bit-identical to
+   * decode_group().
+   *
+   * Reuses the IQ3_XXS tile scheme (see Iq3XxsDecoder::decode_group_fast): a
+   * 4-row unit is 4 rows x the 8 values of one l, the per-unit value table holds
+   * slot = 2*code + sign over 8 magnitudes, `grid_byte >> 1` is the magnitude
+   * code of the {1,3,...,15} alphabet, and the signs come from vpmultishiftqb on
+   * the unit's 4-byte sign group.  IQ3_S differs only in that the 9-bit grid
+   * index is split (qs byte + one qh bit), the sign mask is stored instead of
+   * derived from ksigns_iq2xs, and the sub-scale is the group's own byte with
+   * the d*(1+2*sc) multiplier.
+   */
+  static inline void decode_group_fast(const uint8_t* chunks, const uint16_t* scales, ggml_bf16_t* out) {
+#if defined(__AVX512VBMI__) && defined(__AVX512BW__) && defined(__AVX512BF16__)
+    alignas(64) uint8_t scb[16];
+#pragma GCC unroll 16
+    for (int j = 0; j < 16; ++j) scb[j] = chunks[kRawGroupBytes * j + 9];
+    const __m512 d = _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(scales)));
+    const __m512i sc = _mm512_cvtepu8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(scb)));
+    const __m512 base = _mm512_mul_ps(
+        d, _mm512_add_ps(_mm512_set1_ps(1.0f), _mm512_mul_ps(_mm512_cvtepi32_ps(sc), _mm512_set1_ps(2.0f))));
+    const __m512 mags = _mm512_load_ps(kIq3sMag32);
+    const __m512i sgnmask = _mm512_set1_epi16(static_cast<short>(0x8000));
+    const __m512i row_lane = _mm512_load_si512(reinterpret_cast<const void*>(kIq3RowLane));
+    const __m512i tbl_lo_idx = _mm512_load_si512(reinterpret_cast<const void*>(kIq3TblLo));
+    const __m512i tbl_hi_idx = _mm512_load_si512(reinterpret_cast<const void*>(kIq3TblHi));
+    const __m256i pair_idx = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(kIq2PairIdx));
+    const __m256i row_bias = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(kIq3RowBias));
+    const __m256i seven = _mm256_set1_epi8(7);
+    const __m256i one = _mm256_set1_epi8(1);
+
+#pragma GCC unroll 4
+    for (int jg = 0; jg < 4; ++jg) {
+      // --- this 4-row group's value table (the two vpermi2w sources) ---------
+      const __m512i r0 = _mm512_add_epi32(row_lane, _mm512_set1_epi32(4 * jg));
+      const __m512i r1 = _mm512_add_epi32(r0, _mm512_set1_epi32(2));
+      const __m256i m0 = reinterpret_cast<__m256i>(
+          _mm512_cvtneps_pbh(_mm512_mul_ps(_mm512_permutexvar_ps(r0, base), mags)));
+      const __m256i m1 = reinterpret_cast<__m256i>(
+          _mm512_cvtneps_pbh(_mm512_mul_ps(_mm512_permutexvar_ps(r1, base), mags)));
+      const __m512i pos = _mm512_inserti64x4(_mm512_castsi256_si512(m0), m1, 1);
+      const __m512i neg = _mm512_xor_si512(pos, sgnmask);
+      const __m512i tbl_lo = _mm512_permutex2var_epi16(pos, tbl_lo_idx, neg);
+      const __m512i tbl_hi = _mm512_permutex2var_epi16(pos, tbl_hi_idx, neg);
+
+      const uint8_t* q0 = chunks + kRawGroupBytes * 4 * jg;
+      const uint8_t* q1 = q0 + kRawGroupBytes;
+      const uint8_t* q2 = q0 + 2 * kRawGroupBytes;
+      const uint8_t* q3 = q0 + 3 * kRawGroupBytes;
+      const int qh0 = q0[8], qh1 = q1[8], qh2 = q2[8], qh3 = q3[8];
+      uint32_t sg0, sg1, sg2, sg3;
+      std::memcpy(&sg0, q0 + 10, 4);
+      std::memcpy(&sg1, q1 + 10, 4);
+      std::memcpy(&sg2, q2 + 10, 4);
+      std::memcpy(&sg3, q3 + 10, 4);
+      uint64_t qs0, qs1, qs2, qs3;
+      std::memcpy(&qs0, q0, 8);
+      std::memcpy(&qs1, q1, 8);
+      std::memcpy(&qs2, q2, 8);
+      std::memcpy(&qs3, q3, 8);
+#pragma GCC unroll 4
+      for (int l = 0; l < 4; ++l) {
+        const int sh = 2 * l;
+        const int i10 = static_cast<int>((qs0 >> (16 * l)) & 0xFFu) | (((qh0 >> sh) & 1) << 8);
+        const int i11 = static_cast<int>((qs1 >> (16 * l)) & 0xFFu) | (((qh1 >> sh) & 1) << 8);
+        const int i12 = static_cast<int>((qs2 >> (16 * l)) & 0xFFu) | (((qh2 >> sh) & 1) << 8);
+        const int i13 = static_cast<int>((qs3 >> (16 * l)) & 0xFFu) | (((qh3 >> sh) & 1) << 8);
+        const int i20 = static_cast<int>((qs0 >> (16 * l + 8)) & 0xFFu) | (((qh0 >> (sh + 1)) & 1) << 8);
+        const int i21 = static_cast<int>((qs1 >> (16 * l + 8)) & 0xFFu) | (((qh1 >> (sh + 1)) & 1) << 8);
+        const int i22 = static_cast<int>((qs2 >> (16 * l + 8)) & 0xFFu) | (((qh2 >> (sh + 1)) & 1) << 8);
+        const int i23 = static_cast<int>((qs3 >> (16 * l + 8)) & 0xFFu) | (((qh3 >> (sh + 1)) & 1) << 8);
+        // 4 rows x 2 iq3s_grid entries = 8 lookups, packed as 8 B per row
+        // (dword 2m = row m's first entry, 2m+1 = its second, the order
+        // Iq3XxsDecoder::decode_group_fast uses).
+        const __m256i g = _mm256_set_epi32(static_cast<int>(kIq3sGrid[i23]), static_cast<int>(kIq3sGrid[i13]),
+                                           static_cast<int>(kIq3sGrid[i22]), static_cast<int>(kIq3sGrid[i12]),
+                                           static_cast<int>(kIq3sGrid[i21]), static_cast<int>(kIq3sGrid[i11]),
+                                           static_cast<int>(kIq3sGrid[i20]), static_cast<int>(kIq3sGrid[i10]));
+        const __m256i grid = _mm256_permutexvar_epi8(pair_idx, g);
+        const uint32_t sbv = ((sg0 >> (8 * l)) & 0xFFu) | (((sg1 >> (8 * l)) & 0xFFu) << 8) |
+                             (((sg2 >> (8 * l)) & 0xFFu) << 16) | (((sg3 >> (8 * l)) & 0xFFu) << 24);
+        const __m256i sb = _mm256_set1_epi32(static_cast<int>(sbv));
+        const __m256i sign = _mm256_and_si256(_mm256_multishift_epi64_epi8(pair_idx, sb), one);
+        const __m256i code = _mm256_and_si256(_mm256_srli_epi16(grid, 1), seven);
+        const __m256i slot = _mm256_add_epi8(_mm256_add_epi8(_mm256_slli_epi16(code, 1), sign), row_bias);
+        const __m512i v = _mm512_permutex2var_epi16(tbl_lo, _mm512_cvtepu8_epi16(slot), tbl_hi);
+        ggml_bf16_t* dst = out + (4 * l) * 32 + 8 * jg;
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst), _mm512_castsi512_si128(v));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + 32), _mm512_extracti32x4_epi32(v, 1));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + 64), _mm512_extracti32x4_epi32(v, 2));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + 96), _mm512_extracti32x4_epi32(v, 3));
+      }
+    }
+#else
+    decode_group(chunks, scales, out);
+#endif
+  }
+
+  /// DEC 0 = scalar reference, DEC 1 = vectorised (bit-identical).
+  template <int DEC>
+  static inline void decode_group_sel(const uint8_t* chunks, const uint16_t* scales, ggml_bf16_t* out) {
+    if constexpr (DEC == 0) {
+      decode_group(chunks, scales, out);
+    } else {
+      decode_group_fast(chunks, scales, out);
+    }
+  }
+};
+
+/**
+ * GGUF MXFP4 (GGML_TYPE_MXFP4): 17 B / 32 values = 16 B E2M1 nibble pairs +
+ * 1 B UE8M0 group exponent.
+ *
+ * ggml's reference is
+ *   d = ggml_e8m0_to_fp32_half(e)          // 2^(e-128)
+ *   y[j]      = d * kvalues_mxfp4[qs[j] & 0xf]   // kvalues = {0,1,2,3,4,6,8,12}
+ *   y[j + 16] = d * kvalues_mxfp4[qs[j] >> 4]    //            and the negatives
+ * i.e. the *low* nibble of byte j is element j and the high nibble element
+ * j + 16 (the upstream half-block interleave).  d * 2 * E2M1(nib) is exactly
+ * 2^(e-127) * E2M1(nib), so this is the same arithmetic as the FP4 AMX kernel
+ * (E2M1 bf16 LUT + a signed E8M0 exponent add) applied to a k-pair-ordered
+ * nibble byte:
+ *
+ *   value(k = 2kp)   = LUT[low  nibble of byte kp], exponent += e - 127
+ *   value(k = 2kp+1) = LUT[high nibble of byte kp], exponent += e - 127
+ *
+ * which is what pack_group() builds, so decode_group_fast() can hand the
+ * transposed 256 B block to GemmKernel224MXFP4AMXImpl::decode_group_sel<1>()
+ * verbatim (same LUT, same exponent add -> bit-identical to ggml for every
+ * e >= 2; e < 2 decodes to a BF16 subnormal in ggml and is rejected at pack
+ * time, exactly like the FP4 kernel's kRejectZeroScaleCode).
+ *
+ * BufferB: `b` = 16 rows x 16 B nibbles per group (== the raw 256 B of nibbles),
+ * `d` = 16 rows x 1 B UE8M0 codes per group (== the raw 16 scale bytes), so
+ * packed residency is exactly the raw size (272 B per 512 values).
+ */
+struct Mxfp4Decoder {
+  static constexpr int kBlockValues = 32;   // QK_MXFP4
+  static constexpr int kBlockBytes = 17;    // 16 B nibbles + 1 B e8m0
+  static constexpr int kGroupsPerBlock = kBlockValues / 32;  // 1
+  static constexpr int kRawGroupBytes = 16;                  // nibbles only
+  static constexpr int kGroupBytes = 16 * kRawGroupBytes;    // 256 B packed chunk block
+  static constexpr int kScaleBlockValues = 32;               // one e8m0 code per group
+  static constexpr int kScaleBytes = 1;
+
+  static const char* name() { return "MXFP4"; }
+
+  static constexpr size_t raw_group_offset(int k_group) {
+    return static_cast<size_t>(k_group) * kBlockBytes + 1;
+  }
+  static constexpr size_t raw_scale_offset(int k_group) {
+    return static_cast<size_t>(k_group) * kBlockBytes;
+  }
+
+  /// The UE8M0 code of one 32-value group.  Codes 0 and 1 scale an E2M1
+  /// magnitude down to a BF16 subnormal, which the kernel's exact exponent add
+  /// cannot produce; reject them loudly instead of decoding a wrong value.
+  static inline void read_scale(uint8_t* dst, const uint8_t* row, int k_block) {
+    const uint8_t e = row[raw_scale_offset(k_block)];
+    if (e < 2) {
+      throw std::runtime_error(
+          "MXFP4 IQ-AMX: E8M0 scale code " + std::to_string(static_cast<int>(e)) +
+          " decodes to a BF16 subnormal (ggml e8m0_to_fp32_half) and cannot be applied by the kernel's exact "
+          "exponent add");
+    }
+    dst[0] = e;
+  }
+
+  /// Nibble-pair repack: GGUF's (low = k, high = k + 16) byte becomes the
+  /// k-pair byte the FP4 AMX kernel's decode expects (low = 2kp, high = 2kp+1).
+  static inline void pack_group(uint8_t* dst, const uint8_t* row, int k_group) {
+    const uint8_t* q = row + raw_group_offset(k_group);
+    for (int c = 0; c < 8; ++c) {
+      dst[c] = static_cast<uint8_t>((q[2 * c] & 0x0F) | ((q[2 * c + 1] & 0x0F) << 4));
+      dst[8 + c] = static_cast<uint8_t>((q[2 * c] >> 4) | (q[2 * c + 1] & 0xF0));
+    }
+  }
+
+  /// ggml's `ggml_e8m0_to_fp32_half`, verbatim (fp32 reference path only).
+  static inline float e8m0_to_fp32_half(uint8_t x) {
+    const uint32_t bits = (x < 2) ? (static_cast<uint32_t>(0x00200000u) << x)
+                                  : (static_cast<uint32_t>(x - 1) << 23);
+    float value;
+    std::memcpy(&value, &bits, sizeof(value));
+    return value;
+  }
+
+  static inline void decode_group(const uint8_t* chunks, const uint16_t* scales, ggml_bf16_t* out) {
+    const uint8_t* codes = reinterpret_cast<const uint8_t*>(scales);
+    for (int j = 0; j < 16; ++j) {
+      const uint8_t* q = chunks + kRawGroupBytes * j;
+      const float d = e8m0_to_fp32_half(codes[j]);
+      for (int kp = 0; kp < 16; ++kp) {
+        const uint8_t b = q[kp];
+        out[kp * 32 + 2 * j] = GGML_FP32_TO_BF16(d * static_cast<float>(kIqMxfp4Values[b & 0x0F]));
+        out[kp * 32 + 2 * j + 1] = GGML_FP32_TO_BF16(d * static_cast<float>(kIqMxfp4Values[b >> 4]));
+      }
+    }
+  }
+
+  /// Transpose the rowwise 16 x 16 nibble-pair block into the FP4 kernel's
+  /// chunk layout: out[kp][row] = chunks[row][kp] (256 B).  One vpermb per
+  /// source 64 B block gathers the 4 kp columns of its 4 rows, a 4x4 dword
+  /// transpose then puts 16 tile rows' worth of 4-row pieces in order.
+  static inline void transpose_chunks(const uint8_t* chunks, uint8_t* out) {
+#if defined(__AVX512VBMI__) && defined(__AVX512BW__)
+    const __m512i z0 = _mm512_loadu_si512(reinterpret_cast<const void*>(chunks));
+    const __m512i z1 = _mm512_loadu_si512(reinterpret_cast<const void*>(chunks + 64));
+    const __m512i z2 = _mm512_loadu_si512(reinterpret_cast<const void*>(chunks + 128));
+    const __m512i z3 = _mm512_loadu_si512(reinterpret_cast<const void*>(chunks + 192));
+    // pair_idx for byte 4*t + r -> source byte 16*r + t.
+    alignas(64) static constexpr uint8_t kSrcIdx[64] = {
+        0,  16, 32, 48, 1,  17, 33, 49, 2,  18, 34, 50, 3,  19, 35, 51,
+        4,  20, 36, 52, 5,  21, 37, 53, 6,  22, 38, 54, 7,  23, 39, 55,
+        8,  24, 40, 56, 9,  25, 41, 57, 10, 26, 42, 58, 11, 27, 43, 59,
+        12, 28, 44, 60, 13, 29, 45, 61, 14, 30, 46, 62, 15, 31, 47, 63,
+    };
+    // vpermi2d: {y0.d0, y1.d0, y0.d1, y1.d1, ...} and vpermi2q: qword interleave.
+    alignas(64) static constexpr int32_t kDwordInterleave[16] = {0,  16, 1,  17, 2,  18, 3,  19,
+                                                                4,  20, 5,  21, 6,  22, 7,  23};
+    alignas(64) static constexpr int64_t kQwordInterleave[8] = {0, 8, 1, 9, 2, 10, 3, 11};
+    const __m512i src_idx = _mm512_load_si512(reinterpret_cast<const void*>(kSrcIdx));
+    const __m512i dw_idx = _mm512_load_si512(reinterpret_cast<const void*>(kDwordInterleave));
+    const __m512i qw_idx = _mm512_load_si512(reinterpret_cast<const void*>(kQwordInterleave));
+#pragma GCC unroll 4
+    for (int kb = 0; kb < 4; ++kb) {
+      const __m512i I = _mm512_add_epi8(src_idx, _mm512_set1_epi8(static_cast<char>(4 * kb)));
+      const __m512i y0 = _mm512_permutexvar_epi8(I, z0);
+      const __m512i y1 = _mm512_permutexvar_epi8(I, z1);
+      const __m512i y2 = _mm512_permutexvar_epi8(I, z2);
+      const __m512i y3 = _mm512_permutexvar_epi8(I, z3);
+      const __m512i p01 = _mm512_permutex2var_epi32(y0, dw_idx, y1);
+      const __m512i p23 = _mm512_permutex2var_epi32(y2, dw_idx, y3);
+      _mm512_store_si512(reinterpret_cast<void*>(out + 64 * kb), _mm512_permutex2var_epi64(p01, qw_idx, p23));
+    }
+#else
+    for (int j = 0; j < 16; ++j) {
+      for (int kp = 0; kp < 16; ++kp) out[kp * 16 + j] = chunks[j * 16 + kp];
+    }
+#endif
+  }
+
+  /// Vectorised decode: transpose + the FP4 AMX kernel's own VBMI decoder (same
+  /// E2M1 LUT, same exact E8M0 exponent add), hence bit-identical.
+  template <typename Fp4Kernel>
+  static inline void decode_group_fast_with(const uint8_t* chunks, const uint16_t* scales, ggml_bf16_t* out) {
+#if defined(__AVX512VBMI__) && defined(__AVX512BW__) && defined(__AVX512BF16__)
+    alignas(64) uint8_t tbuf[256];
+    transpose_chunks(chunks, tbuf);
+    Fp4Kernel::template decode_group_sel<1>(tbuf, reinterpret_cast<const uint8_t*>(scales), out);
+#else
+    decode_group(chunks, scales, out);
+#endif
+  }
+
+  static inline void decode_group_fast(const uint8_t* chunks, const uint16_t* scales, ggml_bf16_t* out) {
+    decode_group_fast_with<GemmKernel224MXFP4AMXImpl<6>>(chunks, scales, out);
+  }
+
+  /// DEC 0 = scalar reference, DEC 1 = vectorised (bit-identical).
+  template <int DEC>
+  static inline void decode_group_sel(const uint8_t* chunks, const uint16_t* scales, ggml_bf16_t* out) {
+    if constexpr (DEC == 0) {
+      decode_group(chunks, scales, out);
+    } else {
+      decode_group_fast(chunks, scales, out);
+    }
+  }
+};
+
+// ===========================================================================
+// Loop-shape runtime switches (env, read once per process).  They only choose
+// between loop variants that produce bit-identical output: every variant
+// decodes each group exactly once from the same bytes and keeps the k order and
+// every tdpbf16ps.
+//   AMXIQ_PIPE : 0 = serial, 1 = two-buffer pipeline (dp first, default),
+//                2 = two-buffer pipeline (decode first)
+//   AMXIQ_RING : >= 2 enables the depth-N staging ring (default 0 = off)
+//   AMXIQ_PFD  : prefetch distance for the ring variant (default 0)
+// ===========================================================================
+struct IqAmxRingCfg {
+  int depth = 0;
+  int pfd = 0;
+  bool dec_first = false;
+};
+
+inline IqAmxRingCfg& iq_amx_ring_cfg() {
+  static thread_local IqAmxRingCfg cfg;
+  return cfg;
+}
+
+inline int iq_amx_pipe_mode() {
+  static const int v = []() {
+    const char* s = std::getenv("AMXIQ_PIPE");
+    return (s != nullptr) ? std::atoi(s) : 1;
+  }();
+  return v;
+}
+
+inline int iq_amx_ring_depth() {
+  static const int v = []() {
+    const char* s = std::getenv("AMXIQ_RING");
+    return (s != nullptr) ? std::atoi(s) : 0;
+  }();
+  return v;
+}
+
+inline int iq_amx_ring_pfd() {
+  static const int v = []() {
+    const char* s = std::getenv("AMXIQ_PFD");
+    return (s != nullptr) ? std::atoi(s) : 0;
+  }();
+  return v;
+}
+
+inline IqAmxRingCfg iq_amx_ring_cfg_from_env() {
+  IqAmxRingCfg cfg;
+  cfg.depth = iq_amx_ring_depth();
+  cfg.pfd = iq_amx_ring_pfd();
+  cfg.dec_first = iq_amx_pipe_mode() == 2;
+  if (cfg.depth < 0) cfg.depth = 0;
+  if (cfg.depth > 5) cfg.depth = 5;  // ring capacity
+  if (cfg.pfd < 0) cfg.pfd = 0;
+  return cfg;
+}
+
+// ===========================================================================
+// S2: 64-value-chunk NUMA split (`KT_AMXIQ_SPLIT64`, default 0 = off).
+// ---------------------------------------------------------------------------
+// The historical 256-value-block split of the intermediate dimension cannot
+// balance 2304 over 4 NUMA parts (9 blocks -> 3/2/2/2 = 768/512/512/512, part 0
+// gets 33 % of the values).  2304 = 36 x 64 -> 4 x 576 is balanced and every
+// part is still a whole number of 32-value GGUF groups, which is the granularity
+// the packed BufferB layout and the AMX kernel actually need:
+//   * the packed weight bytes are addressed per 32-value group,
+//   * the fp16 `d` of a 256-value block is shared by the 8 groups of that block.
+// A 64-chunk part may therefore start in the middle of a 256-value source block
+// (`k_group_off` = intra-block group offset, 0..7) and be short of whole blocks
+// (`k % 256 != 0`).  Off (default) keeps every historical path byte-identical:
+// all new address arithmetic reduces to the old one when k_group_off == 0.
+// ===========================================================================
+inline int iq_split64_mode() {
+  static const int v = []() {
+    const char* s = std::getenv("KT_AMXIQ_SPLIT64");
+    if (s == nullptr || s[0] == '\0') return 0;
+    return (std::atoi(s) != 0) ? 1 : 0;
+  }();
+  return v;
+}
+
+// ===========================================================================
+// P3-opt: per-expert low-M (m <= 8, qlen <= 8) decode path.
+// ---------------------------------------------------------------------------
+// Measured cost structure of the stock path at qlen == 1 (P3_OPT_REPORT.md §2):
+// the kernel already drops to a single 16-row C tile when m <= 16
+// (`amx_gemm` -> `gemm_tiles_variant<1>`), so what is left is
+//   * the GGUF decode of the weight group (~80 % of a group's time),
+//   * a 1 KB fp32 C-tile store into the C pool followed by a *separate*
+//     `BufferC::to_mat` pass that reads m rows of it back and converts to BF16.
+// The low-M path removes the second item: it keeps the C tile in a stack buffer
+// and writes the BF16 rows straight into the projection output (`dst_bf16`),
+// which makes `to_mat` a no-op.  Every weight group is still decoded exactly
+// once from the same bytes, the k order is unchanged and every tdpbf16ps is the
+// same instruction on the same operands, so the BF16 output is bit-identical to
+// the stock path (verified in P3_OPT_REPORT.md §4).
+//
+// KT_AMXIQ_LOWM selects it (0 = stock path, 1 = low-M path; default 1, and the
+// value is runtime-settable through AMXIQ_DEBUG.set_lowm for in-process A/B).
+// KT_AMXIQ_LOWM_NTH is the minimum number of n-split tasks per (expert,
+// projection) the low-M path asks for (default 8, 0 = stock count); see
+// IQMoeKernel::recommended_nth.  KT_AMXIQ_LOWM_RING / _PFD / AMXIQ_PIPE pick the
+// staging-ring depth and prefetch distance (default: the stock two-buffer pipe).
+// ===========================================================================
+inline int& iq_amx_lowm_mode_ref() {
+  static int v = []() {
+    const char* s = std::getenv("KT_AMXIQ_LOWM");
+    if (s == nullptr || s[0] == '\0') return 1;
+    return (std::atoi(s) != 0) ? 1 : 0;
+  }();
+  return v;
+}
+
+inline int iq_amx_lowm_mode() { return iq_amx_lowm_mode_ref(); }
+
+inline int iq_amx_lowm_nth() {
+  static const int v = []() {
+    const char* s = std::getenv("KT_AMXIQ_LOWM_NTH");
+    int n = (s != nullptr) ? std::atoi(s) : 8;
+    return (n < 0) ? 0 : (n > 128 ? 128 : n);
+  }();
+  return v;
+}
+
+/// Ring/prefetch setting of the low-M decode path (default = stock: the
+/// two-buffer pipeline, no prefetch -- the packed bytes are read sequentially,
+/// so the hardware prefetcher already covers the DRAM latency).
+inline IqAmxRingCfg iq_amx_lowm_ring_cfg() {
+  static const IqAmxRingCfg cfg = iq_amx_ring_cfg_from_env();
+  return cfg;
+}
+
+/**
+ * Scatter one decoded 1 KB staging tile into a logical row-major BF16 matrix:
+ *   staging[kp*32 + 2*j + t] -> out[j*ldc + 2*kp + t]
+ * `out` points at column 0 of the group (k = k_group*32) of row nb*16.
+ */
+inline void iq_amx_scatter_staging(const ggml_bf16_t* staging, ggml_bf16_t* out, int ldc) {
+  for (int kp = 0; kp < 16; ++kp) {
+    for (int j = 0; j < 16; ++j) {
+      std::memcpy(out + static_cast<size_t>(j) * ldc + 2 * kp, staging + kp * 32 + 2 * j, 4);
+    }
+  }
+}
+
+// ===========================================================================
+// BufferB: packed IQ2_XXS sub-blocks in VNNI-chunk order + fp16 block scales.
+// ===========================================================================
+template <typename K>
+struct BufferBIQ2AMXImpl {
+  using dt = uint8_t;
+  using Decoder = typename K::Decoder;
+  uint8_t* b;      // [n/16][k/32][16 rows][kRawGroupBytes]
+  uint16_t* d;     // [n/16][k_scale_count][16] fp16 block scales
+  int n, k;
+  int k_group_count;   // k / 32
+  int k_scale_count;   // packed fp16 scale slots per 16-row block
+  /// S2 (KT_AMXIQ_SPLIT64): intra-256-value-block offset of this buffer's first
+  /// 32-value group (0..7).  Set by from_raw_mat_groups(); 0 on every historical
+  /// 256-value-block path, where all the address arithmetic below is unchanged.
+  int k_group_off = 0;
+
+  static constexpr bool SCALE = true;
+  static constexpr int N_STEP = K::N_STEP;
+  static constexpr int K_STEP = K::K_STEP;
+  static constexpr int TILE_N = K::TILE_N;
+  static constexpr int kGroupsPerScale = Decoder::kScaleBlockValues / K::K_STEP;
+
+  /// Packed weight bytes: 2 bits per weight for IQ2_XXS (n * k / 4).
+  static size_t b_bytes(int n, int k) {
+    const size_t groups = static_cast<size_t>(n / TILE_N) * static_cast<size_t>(k / K::K_STEP);
+    return (groups * Decoder::kGroupBytes + 63) & ~static_cast<size_t>(63);
+  }
+
+  /// Number of fp16 scale slots per 16-row block.  The historical layout is
+  /// `k / 256` (one fp16 `d` per GGUF block).  A 64-chunk part starts at an
+  /// arbitrary 32-group offset, so it can touch up to two blocks more than
+  /// `k / 256` (`ceil((7 + k/32) / 8)`); `required_size` and the constructor must
+  /// agree on this number before the part's source offset is known, hence the
+  /// +2 slack (16 x 2 B per 16-row block, i.e. 0.4 % of the packed weights).
+  /// k % 256 == 0 keeps the historical count: such a part always starts on a
+  /// block boundary (see TpSplit::chunk_split).
+  static int d_slots(int k) {
+    const int whole = k / Decoder::kScaleBlockValues;
+    if (!iq_split64_mode() || k % Decoder::kScaleBlockValues == 0) return whole;
+    return whole + 2;
+  }
+
+  static size_t d_bytes(int n, int k) {
+    return static_cast<size_t>(n / TILE_N) * static_cast<size_t>(d_slots(k)) * TILE_N * Decoder::kScaleBytes;
+  }
+
+  static size_t required_size(int n, int k) { return b_bytes(n, k) + d_bytes(n, k) + 64; }
+
+  BufferBIQ2AMXImpl(int n_, int k_, void* ptr) : n(n_), k(k_) {
+    const bool chunk_ok = iq_split64_mode() ? (k % 64 == 0) : (k % Decoder::kBlockValues == 0);
+    if (n % TILE_N || !chunk_ok || k % K::K_STEP) {
+      printf("BufferBIQ2AMXImpl: n=%d k=%d TILE_N=%d kBlockValues=%d K_STEP=%d split64=%d\n", n, k, TILE_N,
+             Decoder::kBlockValues, K::K_STEP, iq_split64_mode());
+      throw std::runtime_error(iq_split64_mode()
+                                   ? "IQ-AMX requires n % 16 == 0 and k % 64 == 0 (KT_AMXIQ_SPLIT64)"
+                                   : "IQ-AMX requires n % 16 == 0 and k % 256 == 0");
+    }
+    k_group_count = k / K::K_STEP;
+    k_scale_count = d_slots(k);
+    set_data(ptr);
+  }
+
+  /// `ptr` is a single 64-byte aligned block of required_size(); the scales live
+  /// right after the (already 64-byte rounded) packed weights.
+  void set_data(void* ptr) {
+    if (ptr == nullptr) {
+      b = nullptr;
+      d = nullptr;
+      return;
+    }
+    if (reinterpret_cast<intptr_t>(ptr) % 64) throw std::runtime_error("IQ-AMX BufferB needs 64-byte alignment");
+    b = reinterpret_cast<uint8_t*>(ptr);
+    d = reinterpret_cast<uint16_t*>(b + b_bytes(n, k));
+  }
+
+  /// Split storage (the AMXIQ_DEBUG bindings hand over two numpy buffers).
+  void set_data(void* b_ptr, void* d_ptr) {
+    if (b_ptr == nullptr || d_ptr == nullptr) {
+      b = nullptr;
+      d = nullptr;
+      return;
+    }
+    if (reinterpret_cast<intptr_t>(b_ptr) % 64) throw std::runtime_error("IQ-AMX BufferB needs 64-byte alignment");
+    b = reinterpret_cast<uint8_t*>(b_ptr);
+    d = reinterpret_cast<uint16_t*>(d_ptr);
+  }
+
+  /**
+   * Pack one expert's row-major GGUF blocks into the kernel layout.
+   *
+   * `src`           base of the source matrix (row 0, k 0)
+   * `src_row_bytes` row pitch of the source (k_full / kBlockValues * kBlockBytes)
+   * `src_k_byte_off` byte offset of this buffer's first 256-value block (a K
+   *                 split, e.g. the down projection under TP); must be a whole
+   *                 number of kBlockBytes so that the per-block `d` indexing and
+   *                 Decoder::raw_group_offset stay valid
+   * `row_off`       first source row (the n split of gate/up under TP)
+   * `ith`/`nth`     task split over the 16-row blocks (K::split_range_n)
+   */
+  void from_raw_mat_strided(const uint8_t* src, size_t src_row_bytes, size_t src_k_byte_off, int row_off, int ith,
+                            int nth) {
+    if (src_k_byte_off % static_cast<size_t>(Decoder::kBlockBytes)) {
+      throw std::runtime_error("IQ-AMX from_raw_mat_strided: src_k_byte_off must be a multiple of the block size");
+    }
+    // 256-value-block source offset -> the part starts at the block boundary:
+    // its first 32-value group is at global group first_block * 8 (the source
+    // row pointer stays the row base, the block offset lives in the group
+    // index, see Decoder::raw_group_offset).
+    k_group_off = 0;
+    const int first_block = static_cast<int>(src_k_byte_off / static_cast<size_t>(Decoder::kBlockBytes));
+    from_raw_mat_blocks(src, src_row_bytes, first_block, first_block * Decoder::kGroupsPerBlock, row_off, ith, nth);
+  }
+
+  /**
+   * S2: pack a part whose first column is the *32-value group* `src_group_off`
+   * of the full source row (KT_AMXIQ_SPLIT64, e.g. 2304 = 36 x 64 -> four 576
+   * parts whose starts fall at group 18/36/54, i.e. inside a 256-value block).
+   *
+   * Every group still comes from its own source block (`Decoder::pack_group`
+   * takes the global group index, so its block / intra-block address is exact)
+   * and the fp16 `d` written for a scale slot is the `d` of the source block it
+   * belongs to.  On the 256-value path (`src_group_off % 8 == 0` and
+   * `k % 256 == 0`) this is byte-identical to from_raw_mat_strided.
+   *
+   * `ith`/`nth` splits the *rows* (16-row tiles) exactly like the block version.
+   */
+  void from_raw_mat_groups(const uint8_t* src, size_t src_row_bytes, int src_group_off, int row_off, int ith,
+                           int nth) {
+    k_group_off = src_group_off % Decoder::kGroupsPerBlock;
+    from_raw_mat_blocks(src, src_row_bytes, src_group_off / Decoder::kGroupsPerBlock, src_group_off, row_off, ith,
+                        nth);
+  }
+
+  /**
+   * Shared packer body.  `first_block` is the source 256-value block of this
+   * buffer's first group and `first_group` its first 32-value group (`first_block
+   * * 8` on the historical 256-value-block path); the `d` slots of the buffer
+   * are the source blocks first_block, first_block+1, ... in order.
+   */
+  void from_raw_mat_blocks(const uint8_t* src, size_t src_row_bytes, int first_block, int first_group, int row_off,
+                           int ith, int nth) {
+    auto [n_start, n_end] = K::split_range_n(n, ith, nth);
+    if (n_start >= n_end) return;
+    // Only the slots this part actually spans: the last source block may be
+    // short (k % 256 != 0) and reading past the end of the row is not allowed.
+    const int used_slots = (k_group_off + k_group_count - 1) / kGroupsPerScale + 1;
+    if (used_slots > k_scale_count) {
+      throw std::runtime_error("IQ-AMX BufferB scale slots too small for the packed k range");
+    }
+    for (int nb = n_start; nb < n_end; nb += TILE_N) {
+      uint8_t* dst_nb = b + static_cast<size_t>(nb / TILE_N) * k_group_count * Decoder::kGroupBytes;
+      // The scale region is addressed in *bytes* so that a format whose stored
+      // scale is one byte wide (MXFP4's UE8M0 code, kScaleBytes == 1) keeps the
+      // same packed rule -- (row block, scale block, row) with a stride of
+      // kScaleBytes -- instead of being indexed in 16-bit units.  For every
+      // decoder with kScaleBytes == 2 this is byte-identical to the original
+      // uint16_t arithmetic (IQ2_XXS/IQ3_XXS BufferB layout unchanged).
+      uint8_t* d_nb = reinterpret_cast<uint8_t*>(d) +
+                      static_cast<size_t>(nb / TILE_N) * k_scale_count * TILE_N * Decoder::kScaleBytes;
+      for (int j = 0; j < TILE_N; ++j) {
+        const uint8_t* row = src + static_cast<size_t>(row_off + nb + j) * src_row_bytes;
+        for (int ks = 0; ks < used_slots; ++ks) {
+          Decoder::read_scale(d_nb + (static_cast<size_t>(ks) * TILE_N + j) * Decoder::kScaleBytes, row,
+                              first_block + ks);
+        }
+        for (int g = 0; g < k_group_count; ++g) {
+          Decoder::pack_group(dst_nb + static_cast<size_t>(g) * Decoder::kGroupBytes +
+                                  static_cast<size_t>(j) * Decoder::kRawGroupBytes,
+                              row, first_group + g);
+        }
+      }
+    }
+  }
+
+  /// Whole-matrix convenience: row pitch k / kBlockValues * kBlockBytes, no split.
+  void from_raw_mat(const uint8_t* src, int ith, int nth) {
+    from_raw_mat_strided(src, static_cast<size_t>(k) / Decoder::kBlockValues * Decoder::kBlockBytes, 0, 0, ith, nth);
+  }
+
+  /// First byte of the (nb, g) packed chunk block: 16 rows x kRawGroupBytes.
+  const uint8_t* get_group_chunks(int n_begin, int k_group) const {
+    return b + (static_cast<size_t>(n_begin / TILE_N) * k_group_count + k_group) * Decoder::kGroupBytes;
+  }
+
+  /// The 16 per-row scales of the scale block that contains `k_group`.
+  /// `k_group_off` is 0 on every 256-value-block path, where this reduces to
+  /// `k_group / kGroupsPerScale`.
+  const uint16_t* get_group_d(int n_begin, int k_group) const {
+    const size_t scale_block = static_cast<size_t>((k_group + k_group_off) / kGroupsPerScale);
+    const size_t row_block = static_cast<size_t>(n_begin / TILE_N);
+    const size_t per = static_cast<size_t>(TILE_N) * Decoder::kScaleBytes;
+    return reinterpret_cast<const uint16_t*>(reinterpret_cast<const uint8_t*>(d) +
+                                             (row_block * static_cast<size_t>(k_scale_count) + scale_block) * per);
+  }
+
+  /// Same as get_group_d, but starting from the `d0` of group 0 of that 16-row
+  /// block (the kernel's pipelined loops keep `d0` and step over groups).
+  const uint16_t* group_d(const uint16_t* d0, int k_group) const {
+    return reinterpret_cast<const uint16_t*>(
+        reinterpret_cast<const uint8_t*>(d0) +
+        static_cast<size_t>((k_group + k_group_off) / kGroupsPerScale) * TILE_N * Decoder::kScaleBytes);
+  }
+
+  /// Test/debug helper: the fp32 scale applied to `row` at `k_group`.
+  float scale_at(int row, int k_group) const {
+    const uint16_t* s = get_group_d(row - (row % TILE_N), k_group);
+    uint16_t bits;
+    std::memcpy(&bits, reinterpret_cast<const uint8_t*>(s) + static_cast<size_t>(row % TILE_N) * Decoder::kScaleBytes,
+                sizeof(bits));
+    return iq_fp16_to_fp32(bits);
+  }
+};
+
+// ===========================================================================
+// The kernel
+// ===========================================================================
+/**
+ * @tparam N_MT_  number of 16-row m tiles resident in C tiles; M_STEP = 16*N_MT_.
+ *                6 (M_STEP 96) matches the MXFP4 AMX kernel: 6 C tiles + A + B
+ *                is exactly the 8 architectural AMX tiles.
+ * @tparam DEC_   weight-format policy (Iq2XxsDecoder / Iq3XxsDecoder).
+ * @tparam VD_    decode variant inside the tile loop: 0 = the policy's scalar
+ *                reference decoder, 1 (default) = its vectorised decoder.  Both
+ *                produce bit-identical staging tiles, so this only trades speed
+ *                for the ability to A/B against the scalar path.
+ */
+template <int N_MT_, typename DEC_, int VD_ = 1>
+struct GemmKernel224IQ2AMXImpl {
+  using dt = uint8_t;
+  using Decoder = DEC_;
+  using output_t = float;
+  /// Packed bits per weight of the resident GGUF format (IQ2_XXS 2.06, IQ3 3.06).
+  static constexpr double ELEMENT_SIZE =
+      static_cast<double>(Decoder::kBlockBytes) / static_cast<double>(Decoder::kBlockValues);
+  static constexpr int TILE_M = 16;
+  static constexpr int TILE_K = 32;
+  static constexpr int TILE_N = 16;
+  static constexpr int VNNI_BLK = 2;
+
+  static constexpr int N_MT = N_MT_;
+  static constexpr int M_STEP = TILE_M * N_MT_;
+  static constexpr int N_STEP = TILE_N;  // 16: 6 m tiles + A + B fit in 8 AMX tiles
+  static constexpr int K_STEP = TILE_K;  // == one IQ2 32-value group
+
+  static inline const int N_BLOCK = 256;
+  static inline const int K_BLOCK = 7168;  // >= max(hidden, intermediate): one k block
+
+  static std::string name() { return std::string("IQ_AMX_") + Decoder::name(); }
+  static int recommended_nth(int n) { return (n + N_BLOCK - 1) / N_BLOCK; }
+
+  /// 16-row aligned, balanced [begin, end) split of n over nth tasks.  Unlike the
+  /// N_BLOCK chunking of the FP4 kernel this also covers TP shards that are not
+  /// a multiple of 256 columns (e.g. 576 or 1728 gate/up rows).
+  static std::pair<int, int> split_range_n(int n, int ith, int nth) {
+    const int blocks = n / TILE_N;
+    if (nth <= 0 || ith < 0 || ith >= nth) return {0, 0};
+    return {(blocks * ith / nth) * TILE_N, (blocks * (ith + 1) / nth) * TILE_N};
+  }
+
+  static void config() {
+#ifdef HAVE_AMX
+    enable_amx();
+    TileConfig tile_config;
+    tile_config.set_row_col(0, TILE_M, TILE_K * sizeof(ggml_bf16_t));                        // A: 16 x 32 bf16
+    tile_config.set_row_col(1, TILE_K / VNNI_BLK, TILE_N * VNNI_BLK * sizeof(ggml_bf16_t));  // B: 16 x 32 bf16
+    for (int i = 2; i < 8; i++) tile_config.set_row_col(i, TILE_M, TILE_N * sizeof(output_t));  // C: 16 x 16 fp32
+    tile_config.set_config();
+#endif
+  }
+
+  using BufferA = BufferABF16Impl<GemmKernel224IQ2AMXImpl>;
+  using BufferB = BufferBIQ2AMXImpl<GemmKernel224IQ2AMXImpl>;
+  using BufferC = BufferCFP32NStep16Impl<GemmKernel224IQ2AMXImpl>;
+
+  /**
+   * Decode hook.  `DEC` selects a decode implementation for the same weight
+   * format: 0 is the scalar reference decoder every policy must provide, 1 is
+   * its vectorised variant (same output, bit for bit).  The GEMM loop below is
+   * written against this hook, so a new variant or a new format never changes
+   * the tile schedule.
+   */
+  template <int DEC>
+  __attribute__((always_inline)) static inline void decode_group_sel(const uint8_t* chunks, const uint16_t* scales,
+                                                                    ggml_bf16_t* out) {
+    Decoder::template decode_group_sel<DEC>(chunks, scales, out);
+  }
+
+  /// A tile addressing.  Same descriptor as the MXFP4 kernel so one tile loop
+  /// serves both the k-tiled BufferA layout (decode path) and a plain row-major
+  /// m x k block read directly out of gathered activations (prefill path).
+  ///
+  /// NOTE for the row-major (`a != nullptr`) flavour: AMX loads A as whole
+  /// 16-row tiles, so the block must have `ceil(m/TILE_M)*TILE_M` *readable*
+  /// rows (rows past m are read but their C rows are never stored).  The k-tiled
+  /// BufferA path satisfies this by construction (max_m is M_STEP aligned); a
+  /// raw m x k activation buffer must be padded by the caller.
+  struct AView {
+    const ggml_bf16_t* base = nullptr;  ///< element (m_begin, k = 0)
+    size_t row_stride = TILE_K;         ///< elements between adjacent m rows
+    size_t mt_stride = TILE_M * TILE_K; ///< elements between adjacent 16-row tiles
+    size_t kstep_stride = M_STEP;       ///< elements advanced per k element
+  };
+
+  // AMX tile indices are instruction immediates (GCC rejects folded template
+  // constants there), so each C tile is written out explicitly.
+
+  template <int NM>
+  __attribute__((always_inline)) static inline void zero_c_tiles() {
+    if constexpr (NM >= 1) _tile_zero(2);
+    if constexpr (NM >= 2) _tile_zero(3);
+    if constexpr (NM >= 3) _tile_zero(4);
+    if constexpr (NM >= 4) _tile_zero(5);
+    if constexpr (NM >= 5) _tile_zero(6);
+    if constexpr (NM >= 6) _tile_zero(7);
+  }
+
+  /// Load the NM A tiles of one k step and accumulate them into the C tiles.
+  template <int NM>
+  __attribute__((always_inline)) static inline void dp_c_tiles(const AView& a) {
+    const size_t lda = a.row_stride * sizeof(ggml_bf16_t);
+    const ggml_bf16_t* p = a.base;
+    if constexpr (NM >= 1) {
+      _tile_loadd(0, p, lda);
+      _tile_dpbf16ps(2, 0, 1);
+    }
+    if constexpr (NM >= 2) {
+      p += a.mt_stride;
+      _tile_loadd(0, p, lda);
+      _tile_dpbf16ps(3, 0, 1);
+    }
+    if constexpr (NM >= 3) {
+      p += a.mt_stride;
+      _tile_loadd(0, p, lda);
+      _tile_dpbf16ps(4, 0, 1);
+    }
+    if constexpr (NM >= 4) {
+      p += a.mt_stride;
+      _tile_loadd(0, p, lda);
+      _tile_dpbf16ps(5, 0, 1);
+    }
+    if constexpr (NM >= 5) {
+      p += a.mt_stride;
+      _tile_loadd(0, p, lda);
+      _tile_dpbf16ps(6, 0, 1);
+    }
+    if constexpr (NM >= 6) {
+      p += a.mt_stride;
+      _tile_loadd(0, p, lda);
+      _tile_dpbf16ps(7, 0, 1);
+    }
+  }
+
+  template <int NM>
+  __attribute__((always_inline)) static inline void store_c_tiles(float* c) {
+    constexpr size_t kCStride = static_cast<size_t>(TILE_M) * N_STEP;  // floats per C tile
+    if constexpr (NM >= 1) _tile_stored(2, c + 0 * kCStride, N_STEP * sizeof(float));
+    if constexpr (NM >= 2) _tile_stored(3, c + 1 * kCStride, N_STEP * sizeof(float));
+    if constexpr (NM >= 3) _tile_stored(4, c + 2 * kCStride, N_STEP * sizeof(float));
+    if constexpr (NM >= 4) _tile_stored(5, c + 3 * kCStride, N_STEP * sizeof(float));
+    if constexpr (NM >= 5) _tile_stored(6, c + 4 * kCStride, N_STEP * sizeof(float));
+    if constexpr (NM >= 6) _tile_stored(7, c + 5 * kCStride, N_STEP * sizeof(float));
+  }
+
+  /// Epilogue: convert the fp32 C tiles straight into rows of a BF16 matrix with
+  /// pitch `dst_ld` (same RNE conversion as BufferCFP32NStep16Impl::to_mat).
+  template <int NM>
+  __attribute__((always_inline)) static inline void store_bf16_tiles(const float* c, ggml_bf16_t* dst, int dst_ld,
+                                                                    int m_valid) {
+    constexpr size_t kCStride = static_cast<size_t>(TILE_M) * N_STEP;
+    for (int t = 0; t < NM; ++t) {
+      const int rows = std::min(TILE_M, m_valid - t * TILE_M);
+      const float* ct = c + static_cast<size_t>(t) * kCStride;
+      ggml_bf16_t* out = dst + static_cast<size_t>(t) * TILE_M * dst_ld;
+      for (int i = 0; i < rows; ++i) {
+        const float* x = ct + static_cast<size_t>(i) * N_STEP;
+        ggml_bf16_t* y = out + static_cast<size_t>(i) * dst_ld;
+#if defined(__AVX512BF16__)
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(y),
+                            reinterpret_cast<__m256i>(_mm512_cvtneps_pbh(_mm512_load_ps(x))));
+#else
+        for (int j = 0; j < N_STEP; ++j) y[j] = GGML_FP32_TO_BF16(x[j]);
+#endif
+      }
+    }
+  }
+
+  /// Same, into a row-major fp32 matrix (debug / non-fused epilogue).
+  template <int NM>
+  __attribute__((always_inline)) static inline void store_fp32_tiles(const float* c, float* dst, int dst_ld,
+                                                                    int m_valid) {
+    constexpr size_t kCStride = static_cast<size_t>(TILE_M) * N_STEP;
+    for (int t = 0; t < NM; ++t) {
+      const int rows = std::min(TILE_M, m_valid - t * TILE_M);
+      const float* ct = c + static_cast<size_t>(t) * kCStride;
+      float* out = dst + static_cast<size_t>(t) * TILE_M * dst_ld;
+      for (int i = 0; i < rows; ++i) {
+        std::memcpy(out + static_cast<size_t>(i) * dst_ld, ct + static_cast<size_t>(i) * N_STEP,
+                    N_STEP * sizeof(float));
+      }
+    }
+  }
+
+  /// Baseline loop shape: decode one whole group into a single 1 KB staging
+  /// buffer, tile-load it, then run the dp's (strict store -> tileload handoff).
+  template <int NM>
+  __attribute__((always_inline)) static inline void gemm_tiles_serial(int m, int k, int m_begin, int n_begin,
+                                                                     const AView& av, BufferB* bb, float* c,
+                                                                     ggml_bf16_t* dst_bf16, int dst_ld) {
+#ifdef HAVE_AMX
+    zero_c_tiles<NM>();
+    alignas(64) ggml_bf16_t staging[TILE_K * TILE_N];
+    const int n_groups = k / K_STEP;
+    AView step = av;
+    for (int g = 0; g < n_groups; ++g) {
+      decode_group_sel<VD_>(bb->get_group_chunks(n_begin, g), bb->get_group_d(n_begin, g), staging);
+      _tile_loadd(1, staging, TILE_N * VNNI_BLK * sizeof(ggml_bf16_t));
+      step.base = av.base + static_cast<size_t>(g * K_STEP) * av.kstep_stride;
+      dp_c_tiles<NM>(step);
+    }
+    store_c_tiles<NM>(c);
+    if (dst_bf16 != nullptr) {
+      store_bf16_tiles<NM>(c, dst_bf16 + static_cast<size_t>(m_begin) * dst_ld + n_begin, dst_ld,
+                           std::min(m - m_begin, M_STEP));
+    }
+#else
+    (void)m; (void)k; (void)m_begin; (void)n_begin; (void)av; (void)bb; (void)c; (void)dst_bf16; (void)dst_ld;
+    throw std::runtime_error("IQ-AMX requires AMX-BF16");
+#endif
+  }
+
+  /// Two-buffer pipeline: the B tile of group g+1 is decoded into the other half
+  /// of a 2 KB staging buffer while the NM tdpbf16ps of group g are still in the
+  /// AMX unit.  Bit-identical to gemm_tiles_serial for both DP_FIRST settings.
+  template <int NM, bool DP_FIRST>
+  __attribute__((always_inline)) static inline void gemm_tiles_pipe(int m, int k, int m_begin, int n_begin,
+                                                                   const AView& av, BufferB* bb, float* c,
+                                                                   ggml_bf16_t* dst_bf16, int dst_ld) {
+#ifdef HAVE_AMX
+    zero_c_tiles<NM>();
+    alignas(64) ggml_bf16_t staging[2][TILE_K * TILE_N];
+    const int n_groups = k / K_STEP;
+    const uint8_t* chunks = bb->get_group_chunks(n_begin, 0);
+    const uint16_t* d0 = bb->get_group_d(n_begin, 0);
+    decode_group_sel<VD_>(chunks, d0, staging[0]);
+    AView step = av;
+    for (int g = 0; g < n_groups; ++g) {
+      _tile_loadd(1, staging[g & 1], TILE_N * VNNI_BLK * sizeof(ggml_bf16_t));
+      step.base = av.base + static_cast<size_t>(g * K_STEP) * av.kstep_stride;
+      const int nx = g + 1;
+      if constexpr (DP_FIRST) {
+        dp_c_tiles<NM>(step);
+        if (nx < n_groups) {
+          decode_group_sel<VD_>(chunks + static_cast<size_t>(Decoder::kGroupBytes) * nx, bb->group_d(d0, nx),
+                              staging[nx & 1]);
+        }
+      } else {
+        if (nx < n_groups) {
+          decode_group_sel<VD_>(chunks + static_cast<size_t>(Decoder::kGroupBytes) * nx, bb->group_d(d0, nx),
+                              staging[nx & 1]);
+        }
+        dp_c_tiles<NM>(step);
+      }
+    }
+    store_c_tiles<NM>(c);
+    if (dst_bf16 != nullptr) {
+      store_bf16_tiles<NM>(c, dst_bf16 + static_cast<size_t>(m_begin) * dst_ld + n_begin, dst_ld,
+                           std::min(m - m_begin, M_STEP));
+    }
+#else
+    (void)m; (void)k; (void)m_begin; (void)n_begin; (void)av; (void)bb; (void)c; (void)dst_bf16; (void)dst_ld;
+    throw std::runtime_error("IQ-AMX requires AMX-BF16");
+#endif
+  }
+
+  /// `depth`-buffer staging ring (P2 tuning knob): the decode of group
+  /// g+depth-1 is issued while groups g..g+depth-2 are still in flight, with an
+  /// optional explicit prefetch of the packed bytes `pfd` groups ahead.
+  /// Bit-identical to gemm_tiles_serial.
+  template <int NM>
+  __attribute__((always_inline)) static inline void gemm_tiles_ring(int m, int k, int m_begin, int n_begin,
+                                                                  const AView& av, BufferB* bb, float* c,
+                                                                  ggml_bf16_t* dst_bf16, int dst_ld, int depth,
+                                                                  int pfd, bool dec_first) {
+#ifdef HAVE_AMX
+    constexpr int kRing = 5;
+    zero_c_tiles<NM>();
+    alignas(64) ggml_bf16_t staging[kRing][TILE_K * TILE_N];
+    const int n_groups = k / K_STEP;
+    const uint8_t* chunks = bb->get_group_chunks(n_begin, 0);
+    const uint16_t* d0 = bb->get_group_d(n_begin, 0);
+    const int n_pre = std::min(depth - 1, n_groups);
+    for (int p = 0; p < n_pre; ++p) {
+      decode_group_sel<VD_>(chunks + static_cast<size_t>(Decoder::kGroupBytes) * p, bb->group_d(d0, p), staging[p]);
+    }
+    AView step = av;
+    for (int g = 0; g < n_groups; ++g) {
+      _tile_loadd(1, staging[g % kRing], TILE_N * VNNI_BLK * sizeof(ggml_bf16_t));
+      if (pfd > 0 && g + pfd < n_groups) {
+        const uint8_t* pf = chunks + static_cast<size_t>(Decoder::kGroupBytes) * (g + pfd);
+        _mm_prefetch(reinterpret_cast<const char*>(pf), _MM_HINT_T0);
+        _mm_prefetch(reinterpret_cast<const char*>(pf + 64), _MM_HINT_T0);
+        if constexpr (Decoder::kGroupBytes > 128) {
+          _mm_prefetch(reinterpret_cast<const char*>(pf + 128), _MM_HINT_T0);
+          _mm_prefetch(reinterpret_cast<const char*>(pf + 192), _MM_HINT_T0);
+        }
+      }
+      step.base = av.base + static_cast<size_t>(g * K_STEP) * av.kstep_stride;
+      const int far = g + depth - 1;
+      if (dec_first) {
+        if (far < n_groups) {
+          decode_group_sel<VD_>(chunks + static_cast<size_t>(Decoder::kGroupBytes) * far, bb->group_d(d0, far),
+                              staging[far % kRing]);
+        }
+        dp_c_tiles<NM>(step);
+      } else {
+        dp_c_tiles<NM>(step);
+        if (far < n_groups) {
+          decode_group_sel<VD_>(chunks + static_cast<size_t>(Decoder::kGroupBytes) * far, bb->group_d(d0, far),
+                              staging[far % kRing]);
+        }
+      }
+    }
+    store_c_tiles<NM>(c);
+    if (dst_bf16 != nullptr) {
+      store_bf16_tiles<NM>(c, dst_bf16 + static_cast<size_t>(m_begin) * dst_ld + n_begin, dst_ld,
+                           std::min(m - m_begin, M_STEP));
+    }
+#else
+    (void)m; (void)k; (void)m_begin; (void)n_begin; (void)av; (void)bb; (void)c; (void)dst_bf16; (void)dst_ld;
+    (void)depth; (void)pfd; (void)dec_first;
+    throw std::runtime_error("IQ-AMX requires AMX-BF16");
+#endif
+  }
+
+  template <int NM>
+  __attribute__((always_inline)) static inline void gemm_tiles_variant(int m, int k, int m_begin, int n_begin,
+                                                                     const AView& av, BufferB* bb, float* c,
+                                                                     ggml_bf16_t* dst_bf16, int dst_ld) {
+    const IqAmxRingCfg ring = iq_amx_ring_cfg();
+    if (ring.depth >= 2) {
+      gemm_tiles_ring<NM>(m, k, m_begin, n_begin, av, bb, c, dst_bf16, dst_ld, ring.depth, ring.pfd, ring.dec_first);
+    } else if (iq_amx_pipe_mode() == 0) {
+      gemm_tiles_serial<NM>(m, k, m_begin, n_begin, av, bb, c, dst_bf16, dst_ld);
+    } else if (iq_amx_pipe_mode() == 2) {
+      gemm_tiles_pipe<NM, false>(m, k, m_begin, n_begin, av, bb, c, dst_bf16, dst_ld);
+    } else {
+      gemm_tiles_pipe<NM, true>(m, k, m_begin, n_begin, av, bb, c, dst_bf16, dst_ld);
+    }
+  }
+
+  static void amx_gemm(int m, int n, int k, int m_begin, int n_begin, const AView& av, BufferB* bb, float* c,
+                       ggml_bf16_t* dst_bf16, int dst_ld) {
+    const int n_mt = std::min((std::min(m - m_begin, M_STEP) + TILE_M - 1) / TILE_M, N_MT);
+    switch (n_mt) {
+      case 1:
+        gemm_tiles_variant<1>(m, k, m_begin, n_begin, av, bb, c, dst_bf16, dst_ld);
+        break;
+      case 2:
+        gemm_tiles_variant<2>(m, k, m_begin, n_begin, av, bb, c, dst_bf16, dst_ld);
+        break;
+      case 3:
+        gemm_tiles_variant<3>(m, k, m_begin, n_begin, av, bb, c, dst_bf16, dst_ld);
+        break;
+      case 4:
+        gemm_tiles_variant<4>(m, k, m_begin, n_begin, av, bb, c, dst_bf16, dst_ld);
+        break;
+      case 5:
+        gemm_tiles_variant<5>(m, k, m_begin, n_begin, av, bb, c, dst_bf16, dst_ld);
+        break;
+      default:
+        gemm_tiles_variant<N_MT>(m, k, m_begin, n_begin, av, bb, c, dst_bf16, dst_ld);
+        break;
+    }
+  }
+};
+
+using GemmKernel224IQ2XXSAMX = GemmKernel224IQ2AMXImpl<6, Iq2XxsDecoder>;  // M_STEP = 96, vectorised decode
+using GemmKernel224IQ2XXSRefAMX = GemmKernel224IQ2AMXImpl<6, Iq2XxsDecoder, 0>;  // scalar-decode A/B reference
+using GemmKernel224IQ3XXSAMX = GemmKernel224IQ2AMXImpl<6, Iq3XxsDecoder>;        // M_STEP = 96, vectorised decode
+using GemmKernel224IQ3XXSRefAMX = GemmKernel224IQ2AMXImpl<6, Iq3XxsDecoder, 0>;   // scalar-decode A/B reference
+// P1b2b: the remaining four GGUF formats, same tile geometry contract
+// (16x32x16, K_STEP 32, M_STEP 96) -- only the decoder policy changes.  The
+// template name stays "224IQ2" for that reason.  MXFP4 uses
+// GemmKernel224IQMXFP4AMX (not the alias GemmKernel224MXFP4AMX, which is the
+// native FP4 kernel of amx_fp4_amx_kernel.hpp); the IQ MXFP4 instantiation only
+// borrows that kernel's decode.
+using GemmKernel224IQ2XSAMX = GemmKernel224IQ2AMXImpl<6, Iq2XsDecoder>;
+using GemmKernel224IQ2XSRefAMX = GemmKernel224IQ2AMXImpl<6, Iq2XsDecoder, 0>;
+using GemmKernel224IQ2SAMX = GemmKernel224IQ2AMXImpl<6, Iq2SDecoder>;
+using GemmKernel224IQ2SRefAMX = GemmKernel224IQ2AMXImpl<6, Iq2SDecoder, 0>;
+using GemmKernel224IQ3SAMX = GemmKernel224IQ2AMXImpl<6, Iq3SDecoder>;
+using GemmKernel224IQ3SRefAMX = GemmKernel224IQ2AMXImpl<6, Iq3SDecoder, 0>;
+using GemmKernel224IQMXFP4AMX = GemmKernel224IQ2AMXImpl<6, Mxfp4Decoder>;
+using GemmKernel224IQMXFP4RefAMX = GemmKernel224IQ2AMXImpl<6, Mxfp4Decoder, 0>;
+
+// ===========================================================================
+// Debug/validation helpers: decode whole matrices into logical row-major BF16.
+// ===========================================================================
+/// Decode one expert from the packed BufferB layout into `out` ([n, k], pitch `ldc`).
+template <typename K, int DEC = 1>
+inline void iq_amx_decode_packed_to_mat(typename K::BufferB* bb, int n, int k, ggml_bf16_t* out, int ldc) {
+  const int n_groups = k / K::K_STEP;
+  for (int nb = 0; nb < n; nb += K::TILE_N) {
+    for (int g = 0; g < n_groups; ++g) {
+      alignas(64) ggml_bf16_t staging[K::TILE_K * K::TILE_N];
+      K::template decode_group_sel<DEC>(bb->get_group_chunks(nb, g), bb->get_group_d(nb, g), staging);
+      iq_amx_scatter_staging(staging, out + static_cast<size_t>(nb) * ldc + static_cast<size_t>(g) * K::K_STEP, ldc);
+    }
+  }
+}
+
+/// Decode one expert straight from the raw GGUF rows ([n, k/kBlockValues*kBlockBytes],
+/// row pitch `raw_row_bytes`) into `out` ([n, k], pitch `ldc`).  This path never
+/// touches BufferB, so it pins the decoder itself against the reference.
+template <typename K, int DEC = 1>
+inline void iq_amx_decode_raw_to_mat(const uint8_t* raw, size_t raw_row_bytes, int n, int k, ggml_bf16_t* out,
+                                     int ldc) {
+  using Decoder = typename K::Decoder;
+  const int n_groups = k / K::K_STEP;
+  for (int nb = 0; nb < n; nb += K::TILE_N) {
+    for (int g = 0; g < n_groups; ++g) {
+      const int ks = g / BufferBIQ2AMXImpl<K>::kGroupsPerScale;
+      alignas(64) uint8_t chunks[Decoder::kGroupBytes];
+      alignas(64) uint8_t scales[K::TILE_N * Decoder::kScaleBytes];
+      for (int j = 0; j < K::TILE_N; ++j) {
+        const uint8_t* row = raw + static_cast<size_t>(nb + j) * raw_row_bytes;
+        Decoder::pack_group(chunks + static_cast<size_t>(j) * Decoder::kRawGroupBytes, row, g);
+        Decoder::read_scale(scales + static_cast<size_t>(j) * Decoder::kScaleBytes, row, ks);
+      }
+      alignas(64) ggml_bf16_t staging[K::TILE_K * K::TILE_N];
+      K::template decode_group_sel<DEC>(chunks, reinterpret_cast<const uint16_t*>(scales), staging);
+      iq_amx_scatter_staging(staging, out + static_cast<size_t>(nb) * ldc + static_cast<size_t>(g) * K::K_STEP, ldc);
+    }
+  }
+}
+
+// ===========================================================================
+// Drivers (mirror fp4_amx_mat_mul*)
+// ===========================================================================
+/// Core driver.  `a == nullptr` reads A from the k-tiled BufferA (decode path);
+/// otherwise A is the row-major m x k block at `a` with row pitch `lda`.
+template <typename K>
+inline void iq_amx_mat_mul_impl(int m, int n, int n_start, int n_end, int k, const ggml_bf16_t* a, int lda,
+                                typename K::BufferA* ba, typename K::BufferB* bb, typename K::BufferC* bc,
+                                int m_start = 0, int m_end = -1) {
+  if (n_start >= n_end) return;
+  if (m_end < 0) m_end = m;
+  const bool fused = bc->dst_bf16 != nullptr;
+  const int dst_ld = bc->n;
+  for (int m_begin = m_start; m_begin < m_end; m_begin += K::M_STEP) {
+    typename K::AView av;
+    if (a != nullptr) {
+      av.base = a + static_cast<size_t>(m_begin) * lda;
+      av.row_stride = static_cast<size_t>(lda);
+      av.mt_stride = static_cast<size_t>(K::TILE_M) * lda;
+      av.kstep_stride = 1;
+    } else {
+      av.base = ba->get_submat(m, k, m_begin, 0);
+      av.row_stride = K::K_STEP;
+      av.mt_stride = K::TILE_M * K::K_STEP;
+      av.kstep_stride = K::M_STEP;
+    }
+    for (int n_begin = n_start; n_begin < n_end; n_begin += K::N_STEP) {
+      alignas(64) float cbuf[K::M_STEP * K::N_STEP];
+      float* c = fused ? cbuf : bc->get_submat(m, n, m_begin, n_begin);
+      K::amx_gemm(m, n, k, m_begin, n_begin, av, bb, c, bc->dst_bf16, dst_ld);
+    }
+  }
+}
+
+/// A from the k-tiled BufferA layout: the decode path (a single input row padded
+/// to a full 16-row tile by BufferABF16Impl::from_mat), n split over the threads.
+template <typename K>
+inline void iq_amx_mat_mul(int m, int n, int k, std::shared_ptr<typename K::BufferA> ba,
+                           std::shared_ptr<typename K::BufferB> bb, std::shared_ptr<typename K::BufferC> bc, int ith,
+                           int nth) {
+  // Decode path: the ring/prefetch knobs belong to the prefill driver tasks, so
+  // a worker that ran one earlier must not keep them here.
+  iq_amx_ring_cfg() = IqAmxRingCfg{};
+  auto [n_start, n_end] = K::split_range_n(n, ith, nth);
+  iq_amx_mat_mul_impl<K>(m, n, n_start, n_end, k, nullptr, 0, ba.get(), bb.get(), bc.get());
+}
+
+/// A read directly from a gathered row-major m x k block (lda elements per row).
+template <typename K>
+inline void iq_amx_mat_mul_direct_a(int m, int n, int k, const ggml_bf16_t* a, int lda,
+                                    std::shared_ptr<typename K::BufferB> bb, std::shared_ptr<typename K::BufferC> bc,
+                                    int ith, int nth) {
+  auto [n_start, n_end] = K::split_range_n(n, ith, nth);
+  iq_amx_mat_mul_impl<K>(m, n, n_start, n_end, k, a, lda, nullptr, bb.get(), bc.get());
+}
+
+/// Same, over an explicit n range (one task per (expert, projection) keeps the
+/// gathered A block in L2 instead of reloading it per n-range thread).
+template <typename K>
+inline void iq_amx_mat_mul_direct_a_range(int m, int n, int k, const ggml_bf16_t* a, int lda,
+                                          typename K::BufferB* bb, typename K::BufferC* bc, int n_start, int n_end,
+                                          int m_start = 0, int m_end = -1) {
+  iq_amx_mat_mul_impl<K>(m, n, n_start, n_end, k, a, lda, nullptr, bb, bc, m_start, m_end);
+}
+
+/**
+ * Row-major fp32 output over an explicit n range: the driver behind
+ * AMXIQ_DEBUG.gemm_iq2_xxs (and reusable by any caller that wants the raw fp32
+ * accumulator instead of the fused BF16 epilogue).  `c` is [m, ldc].
+ * `a` must have ceil(m/TILE_M)*TILE_M readable rows (see AView).
+ */
+template <typename K>
+inline void iq_amx_mat_mul_fp32_out(int m, int n, int k, const ggml_bf16_t* a, int lda, typename K::BufferB* bb,
+                                    float* c, int ldc, int n_start, int n_end, int m_start = 0, int m_end = -1) {
+  if (n_start >= n_end) return;
+  if (m_end < 0) m_end = m;
+  for (int m_begin = m_start; m_begin < m_end; m_begin += K::M_STEP) {
+    typename K::AView av;
+    av.base = a + static_cast<size_t>(m_begin) * lda;
+    av.row_stride = static_cast<size_t>(lda);
+    av.mt_stride = static_cast<size_t>(K::TILE_M) * lda;
+    av.kstep_stride = 1;
+    for (int n_begin = n_start; n_begin < n_end; n_begin += K::N_STEP) {
+      alignas(64) float cbuf[K::M_STEP * K::N_STEP];
+      K::amx_gemm(m, n, k, m_begin, n_begin, av, bb, cbuf, nullptr, 0);
+      const int m_valid = std::min(K::M_STEP, m - m_begin);
+      K::template store_fp32_tiles<K::N_MT>(cbuf, c + static_cast<size_t>(m_begin) * ldc + n_begin, ldc, m_valid);
+    }
+  }
+}
+
+}  // namespace amx
+
+#endif  // AMX_IQ_AMX_KERNEL_HPP

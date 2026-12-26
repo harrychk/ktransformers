@@ -222,7 +222,7 @@ class KExpertsCPUBuffer:
 
     capture_bs: List = list()
     capture_buffers: Dict = dict()
-    temp_bs: int = 0
+    temp_key: tuple = ()
     temp_buffer: tuple = tuple()
     buffer_depth: int = 2
     # Native tasks/captured host callbacks store raw pointers to these CPU-only
@@ -238,9 +238,13 @@ class KExpertsCPUBuffer:
 
         pin_memory = True
 
-        if batch_size in cls.capture_buffers:
-            return cls.capture_buffers[batch_size]
-        if batch_size == cls.temp_bs:
+        # The buffers include topk-shaped expert ids/weights. Keying only by
+        # batch size makes a draft MoE (topk 3) reuse the target MoE's topk-6
+        # buffers at the same token count, and the 6-vs-3 copy raises/crashes.
+        key = (batch_size, num_experts_per_tok, hidden_size)
+        if key in cls.capture_buffers:
+            return cls.capture_buffers[key]
+        if key == cls.temp_key:
             return cls.temp_buffer
 
         input_tensor_cpu = [
@@ -286,8 +290,8 @@ class KExpertsCPUBuffer:
             output_gpu,
         )
         if batch_size in cls.capture_bs:
-            cls.capture_buffers[batch_size] = cur_buffer
-        cls.temp_bs = batch_size
+            cls.capture_buffers[key] = cur_buffer
+        cls.temp_key = key
         cls.temp_buffer = cur_buffer
         return cur_buffer
 
@@ -997,5 +1001,5 @@ class BaseMoEWrapper(_MoEBase, ABC):
         to reset the buffer state or free memory.
         """
         KExpertsCPUBuffer.capture_buffers.clear()
-        KExpertsCPUBuffer.temp_bs = 0
+        KExpertsCPUBuffer.temp_key = ()
         KExpertsCPUBuffer.temp_buffer = tuple()
